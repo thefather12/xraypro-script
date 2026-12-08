@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.3"
+XRAYPRO_VERSION="4.4"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1725,7 +1725,7 @@ SSH_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 22
 
 MAX_PAYLOAD = 2 * 1024 * 1024
 SESSION_IDLE = 180  # segundos sin actividad para cerrar la sesion
-FLUSH_MS = 0.05     # sellar chunk parcial tras 50 ms sin datos nuevos
+FLUSH_MS = 0.02     # sellar chunk parcial tras 50 ms sin datos nuevos
 
 sessions = {}
 sessions_lock = threading.Lock()
@@ -1861,7 +1861,7 @@ class Session:
         with self.cond:
             if self.chunk_size is None:
                 self.chunk_size = chunk_size
-            self._produce_locked(claim + count, time.time() + 0.6)
+            self._produce_locked(claim + count, time.time() + 0.2)
             for i in range(count):
                 seq = claim + i
                 chunk = self.chunks.get(seq, b"")
