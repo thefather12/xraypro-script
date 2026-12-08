@@ -999,8 +999,12 @@ def estado_text(data):
 
 # ---------- SSH ----------
 SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "stunnel4",
-             "sslh": "sslh", "ws": "xraypro-ws", "udpgw": "xraypro-udpgw",
+             "sslh": "sslh", "ws": "xraypro-ws", "wss": "stunnel4", "udpgw": "xraypro-udpgw",
              "slowdns": "xraypro-slowdns", "bhttp": "xraypro-bhttp"}
+
+def ssh_puertos(svc, nombre):
+    s = svc.get(nombre, {})
+    return ",".join(str(p) for p in s.get("ports", [s.get("port", "-")]))
 
 def ssh_users(data):
     return data.setdefault("ssh", {}).setdefault("users", [])
@@ -1018,8 +1022,7 @@ def ssh_estado_text(data):
     for nombre, unit in SSH_UNITS.items():
         r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
         estado = "activo" if r.stdout.strip() == "active" else "apagado"
-        puerto = svc.get(nombre, {}).get("port", "-")
-        lines.append(f"• {nombre}: puerto {puerto} ({estado})")
+        lines.append(f"• {nombre}: puertos {ssh_puertos(svc, nombre)} ({estado})")
     lines.append(f"Usuarios SSH: {len(ssh_users(data))}")
     return "\n".join(lines)
 
@@ -1123,7 +1126,7 @@ def handle_callback(token, chat, data_cb, data):
         for nombre, unit in SSH_UNITS.items():
             r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
             icono = "🟢" if r.stdout.strip() == "active" else "🔴"
-            rows.append([btn(f"{icono} {nombre} :{svc.get(nombre, {}).get('port', '-')}", f"ssh_svc:{nombre}")])
+            rows.append([btn(f"{icono} {nombre} :{ssh_puertos(svc, nombre)}", f"ssh_svc:{nombre}")])
         rows.append([btn("⬅ SSH", "ssh_menu")])
         send(token, chat, "Toca un servicio para encenderlo/apagarlo (la configuración de puertos se hace en el menú SSH de la terminal):", rows)
     elif act == "ssh_svc":
@@ -1806,7 +1809,7 @@ import socket
 import sys
 import threading
 
-LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
+LISTEN_PORTS = [int(p) for p in (sys.argv[1] if len(sys.argv) > 1 else "8080").split(",") if p.strip()]
 SSH_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 SSH_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 22
 
@@ -1856,14 +1859,20 @@ def atiende(cliente):
             pass
 
 
-def main():
+def escucha(puerto):
     servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    servidor.bind(("0.0.0.0", LISTEN_PORT))
+    servidor.bind(("0.0.0.0", puerto))
     servidor.listen(128)
     while True:
         cliente, _ = servidor.accept()
         threading.Thread(target=atiende, args=(cliente,), daemon=True).start()
+
+
+def main():
+    for puerto in LISTEN_PORTS:
+        threading.Thread(target=escucha, args=(puerto,), daemon=True).start()
+    threading.Event().wait()
 
 
 if __name__ == "__main__":
@@ -2179,8 +2188,11 @@ for nombre, defecto in [("openssh", {"port": 22, "enabled": True}),
                         ("ws", {"port": 8080, "enabled": False}),
                         ("udpgw", {"port": 7300, "enabled": False}),
                         ("slowdns", {"domain": "", "port": 5300, "enabled": False, "pubkey": ""}),
-                        ("bhttp", {"port": 8082, "enabled": False})]:
+                        ("bhttp", {"port": 8082, "enabled": False}),
+                        ("wss", {"port": 8444, "enabled": False})]:
     svc.setdefault(nombre, defecto)
+    for s in svc.values():
+        s.setdefault("ports", [s.get("port", 0)])
 json.dump(data, open(f, "w"), indent=2)
 PY
 }
@@ -2390,116 +2402,6 @@ ssh_fw_open() {  # puerto protocolo
     fi
 }
 
-setup_openssh() {
-    read -rp "Puerto OpenSSH [$(ssh_svc_get openssh port)]: " port; port="${port:-$(ssh_svc_get openssh port)}"
-    ssh_svc_set openssh port "$port"
-    mkdir -p /etc/ssh/sshd_config.d
-    cat > /etc/ssh/sshd_config.d/xraypro.conf <<EOF
-Port $port
-PasswordAuthentication yes
-PermitRootLogin prohibit-password
-MaxSessions 10
-ClientAliveInterval 60
-EOF
-    ssh_fw_open "$port" tcp
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
-    ok "OpenSSH en puerto $port (contraseña activada)."
-}
-
-setup_dropbear() {
-    ssh_apt dropbear
-    read -rp "Puerto Dropbear [$(ssh_svc_get dropbear port)]: " port; port="${port:-$(ssh_svc_get dropbear port)}"
-    ssh_svc_set dropbear port "$port"; ssh_svc_set dropbear enabled True
-    cat > /etc/default/dropbear <<EOF
-NO_START=0
-DROPBEAR_PORT=$port
-DROPBEAR_EXTRA_ARGS="-w -g"
-DROPBEAR_BANNER=""
-EOF
-    ssh_fw_open "$port" tcp
-    systemctl enable dropbear >/dev/null 2>&1
-    systemctl restart dropbear 2>/dev/null || true
-    ok "Dropbear en puerto $port."
-}
-
-setup_stunnel() {
-    ssh_apt stunnel4
-    read -rp "Puerto Stunnel SSL [$(ssh_svc_get stunnel port)]: " port; port="${port:-$(ssh_svc_get stunnel port)}"
-    ssh_svc_set stunnel port "$port"; ssh_svc_set stunnel enabled True
-    mkdir -p /etc/stunnel
-    if [[ ! -f /etc/stunnel/xraypro.pem ]]; then
-        openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/xp_key.pem \
-            -out /tmp/xp_cert.pem -days 3650 -subj "/CN=$(server_address)" >/dev/null 2>&1
-        cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
-        rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
-    fi
-    cat > /etc/stunnel/xraypro.conf <<EOF
-cert = /etc/stunnel/xraypro.pem
-client = no
-[ssh-ssl]
-accept = $port
-connect = 127.0.0.1:$(ssh_svc_get openssh port)
-EOF
-    ssh_fw_open "$port" tcp
-    systemctl enable stunnel4 >/dev/null 2>&1
-    systemctl restart stunnel4 2>/dev/null || true
-    ok "Stunnel SSL en puerto $port -> SSH."
-}
-
-setup_sslh() {
-    ssh_apt sslh
-    read -rp "Puerto SSLH (multiplexor) [$(ssh_svc_get sslh port)]: " port; port="${port:-$(ssh_svc_get sslh port)}"
-    ssh_svc_set sslh port "$port"; ssh_svc_set sslh enabled True
-    cat > /etc/sslh.cfg <<EOF
-verbose: 0;
-foreground: true;
-inetd: false;
-numeric: true;
-transparent: false;
-timeout: 2;
-user: "root";
-pidfile: "/var/run/sslh.pid";
-listen:
-(
-    { host: "0.0.0.0"; port: "$port"; }
-);
-protocols:
-(
-    { name: "ssh"; service: "ssh"; host: "127.0.0.1"; port: "$(ssh_svc_get openssh port)"; },
-    { name: "ssl"; service: "ssl"; host: "127.0.0.1"; port: "$(ssh_svc_get stunnel port)"; },
-    { name: "http"; service: "http"; host: "127.0.0.1"; port: "$(ssh_svc_get ws port)"; }
-);
-EOF
-    ssh_fw_open "$port" tcp
-    systemctl enable sslh >/dev/null 2>&1
-    systemctl restart sslh 2>/dev/null || true
-    ok "SSLH en puerto $port (SSH+SSL+HTTP en uno)."
-}
-
-setup_ws() {
-    read -rp "Puerto WebSocket [$(ssh_svc_get ws port)]: " port; port="${port:-$(ssh_svc_get ws port)}"
-    ssh_svc_set ws port "$port"; ssh_svc_set ws enabled True
-    write_ws_proxy
-    cat > /etc/systemd/system/xraypro-ws.service <<EOF
-[Unit]
-Description=XRAYPRO WebSocket -> SSH
-After=network.target
-
-[Service]
-User=root
-ExecStart=/usr/bin/python3 $BASE_DIR/ws_proxy.py $port 127.0.0.1 $(ssh_svc_get openssh port)
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-    systemctl enable xraypro-ws >/dev/null 2>&1
-    systemctl restart xraypro-ws 2>/dev/null || true
-    ssh_fw_open "$port" tcp
-    ok "WebSocket en puerto $port -> SSH."
-}
-
 setup_udpgw() {
     read -rp "Puerto UDPGW [$(ssh_svc_get udpgw port)]: " port; port="${port:-$(ssh_svc_get udpgw port)}"
     ssh_svc_set udpgw port "$port"; ssh_svc_set udpgw enabled True
@@ -2601,7 +2503,7 @@ EOF
 
 ssh_status() {
     echo "Servicios SSH / túneles:"
-    for svc in openssh dropbear stunnel sslh ws udpgw slowdns bhttp; do
+    for svc in openssh dropbear stunnel sslh ws wss udpgw slowdns bhttp; do
         local port; port="$(ssh_svc_get "$svc" port)"
         local en; en="$(ssh_svc_get "$svc" enabled)"
         local estado="apagado"
@@ -2621,12 +2523,187 @@ ssh_status() {
     echo "Usuarios SSH: $n"
 }
 
+# ---------- puertos editables / multipuerto ----------
+# Cada servicio guarda "ports": [..] (y "port" = el primero,
+# por compatibilidad). WSS = WebSocket envuelto en SSL
+# (Stunnel -> proxy WS -> SSH).
+
+ssh_ports_get() {  # clave -> "8080,8880"
+    python3 -c "import json;d=json.load(open('$DATA_FILE'));s=d['ssh']['services']['$1'];print(','.join(str(p) for p in s.get('ports',[s.get('port',0)])))"
+}
+
+ssh_ports_set() {  # clave "8080,8880"
+    python3 - "$DATA_FILE" "$1" "$2" <<'PY'
+import json, sys
+f, clave, lista = sys.argv[1], sys.argv[2], sys.argv[3]
+puertos = [int(p) for p in lista.replace(" ", "").split(",") if p.isdigit()]
+data = json.load(open(f))
+s = data["ssh"]["services"][clave]
+s["ports"] = puertos
+s["port"] = puertos[0] if puertos else 0
+json.dump(data, open(f, "w"), indent=2)
+PY
+}
+
+ssh_ask_ports() {  # clave -> eco de la lista elegida
+    local actual; actual="$(ssh_ports_get "$1")"
+    read -rp "Puertos (separados por coma) [$actual]: " lista
+    lista="${lista:-$actual}"
+    echo "$lista"
+}
+
+gen_stunnel_conf() {
+    mkdir -p /etc/stunnel
+    if [[ ! -f /etc/stunnel/xraypro.pem ]]; then
+        openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/xp_key.pem \
+            -out /tmp/xp_cert.pem -days 3650 -subj "/CN=$(server_address)" >/dev/null 2>&1
+        cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
+        rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
+    fi
+    {
+        echo "cert = /etc/stunnel/xraypro.pem"
+        echo "client = no"
+        local i=1
+        for p in $(ssh_ports_get stunnel | tr ',' ' '); do
+            echo "[ssh-ssl-$i]"
+            echo "accept = $p"
+            echo "connect = 127.0.0.1:$(ssh_svc_get openssh port)"
+            i=$((i+1))
+        done
+        i=1
+        for p in $(ssh_ports_get wss | tr ',' ' '); do
+            echo "[ws-ssl-$i]"
+            echo "accept = $p"
+            echo "connect = 127.0.0.1:$(ssh_svc_get ws port)"
+            i=$((i+1))
+        done
+    } > /etc/stunnel/xraypro.conf
+    systemctl restart stunnel4 2>/dev/null || true
+}
+
+setup_openssh() {
+    local lista; lista="$(ssh_ask_ports openssh)"
+    ssh_ports_set openssh "$lista"
+    mkdir -p /etc/ssh/sshd_config.d
+    {
+        for p in $(echo "$lista" | tr ',' ' '); do echo "Port $p"; done
+        echo "PasswordAuthentication yes"
+        echo "PermitRootLogin prohibit-password"
+        echo "MaxSessions 10"
+        echo "ClientAliveInterval 60"
+    } > /etc/ssh/sshd_config.d/xraypro.conf
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+    ok "OpenSSH en puertos: $lista"
+}
+
+setup_dropbear() {
+    ssh_apt dropbear
+    local lista; lista="$(ssh_ask_ports dropbear)"
+    ssh_ports_set dropbear "$lista"; ssh_svc_set dropbear enabled True
+    local primero; primero="$(echo "$lista" | cut -d, -f1)"
+    local extra=""
+    for p in $(echo "$lista" | tr ',' ' '); do
+        [[ "$p" != "$primero" ]] && extra="$extra -p $p"
+    done
+    cat > /etc/default/dropbear <<EOF
+NO_START=0
+DROPBEAR_PORT=$primero
+DROPBEAR_EXTRA_ARGS="-w -g$extra"
+DROPBEAR_BANNER=""
+EOF
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    systemctl enable dropbear >/dev/null 2>&1
+    systemctl restart dropbear 2>/dev/null || true
+    ok "Dropbear en puertos: $lista"
+}
+
+setup_stunnel() {
+    ssh_apt stunnel4
+    local lista; lista="$(ssh_ask_ports stunnel)"
+    ssh_ports_set stunnel "$lista"; ssh_svc_set stunnel enabled True
+    gen_stunnel_conf
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    systemctl enable stunnel4 >/dev/null 2>&1
+    ok "Stunnel (SSL) en puertos: $lista -> SSH"
+}
+
+setup_wss() {
+    ssh_apt stunnel4
+    local lista; lista="$(ssh_ask_ports wss)"
+    ssh_ports_set wss "$lista"; ssh_svc_set wss enabled True
+    # WSS necesita el proxy WS corriendo
+    if ! systemctl is-active --quiet xraypro-ws 2>/dev/null; then
+        setup_ws
+    fi
+    gen_stunnel_conf
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    systemctl enable stunnel4 >/dev/null 2>&1
+    ok "WebSocket+SSL (WSS) en puertos: $lista -> WS -> SSH"
+}
+
+setup_ws() {
+    local lista; lista="$(ssh_ask_ports ws)"
+    ssh_ports_set ws "$lista"; ssh_svc_set ws enabled True
+    write_ws_proxy
+    cat > /etc/systemd/system/xraypro-ws.service <<EOF
+[Unit]
+Description=XRAYPRO WebSocket -> SSH
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/ws_proxy.py $lista 127.0.0.1 $(ssh_svc_get openssh port)
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-ws >/dev/null 2>&1
+    systemctl restart xraypro-ws 2>/dev/null || true
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    ok "WebSocket en puertos: $lista -> SSH"
+}
+
+setup_sslh() {
+    ssh_apt sslh
+    local lista; lista="$(ssh_ask_ports sslh)"
+    ssh_ports_set sslh "$lista"; ssh_svc_set sslh enabled True
+    local primero; primero="$(echo "$lista" | cut -d, -f1)"
+    cat > /etc/sslh.cfg <<EOF
+verbose: 0;
+foreground: true;
+inetd: false;
+numeric: true;
+transparent: false;
+timeout: 2;
+user: "root";
+pidfile: "/var/run/sslh.pid";
+listen:
+(
+    { host: "0.0.0.0"; port: "$primero"; }
+);
+protocols:
+(
+    { name: "ssh"; service: "ssh"; host: "127.0.0.1"; port: "$(ssh_svc_get openssh port)"; },
+    { name: "ssl"; service: "ssl"; host: "127.0.0.1"; port: "$(ssh_svc_get stunnel port)"; },
+    { name: "http"; service: "http"; host: "127.0.0.1"; port: "$(ssh_svc_get ws port)"; }
+);
+EOF
+    ssh_fw_open "$primero" tcp
+    systemctl enable sslh >/dev/null 2>&1
+    systemctl restart sslh 2>/dev/null || true
+    ok "SSLH en puerto $primero (SSH+SSL+HTTP en uno)."
+}
+
 ssh_proto_unit() {
     case "$1" in
         openssh) echo "ssh" ;; dropbear) echo "dropbear" ;;
         stunnel) echo "stunnel4" ;; sslh) echo "sslh" ;;
         ws) echo "xraypro-ws" ;; udpgw) echo "xraypro-udpgw" ;;
         slowdns) echo "xraypro-slowdns" ;; bhttp) echo "xraypro-bhttp" ;;
+        wss) echo "stunnel4" ;;
     esac
 }
 
@@ -2635,13 +2712,13 @@ ssh_proto_setup() {
         openssh) setup_openssh ;; dropbear) setup_dropbear ;;
         stunnel) setup_stunnel ;; sslh) setup_sslh ;;
         ws) setup_ws ;; udpgw) setup_udpgw ;;
-        slowdns) setup_slowdns ;; bhttp) setup_bhttp ;;
+        slowdns) setup_slowdns ;; bhttp) setup_bhttp ;; wss) setup_wss ;;
     esac
 }
 
 render_ssh_menu() {
     local estados=""
-    for svc in openssh dropbear stunnel sslh ws udpgw slowdns bhttp; do
+    for svc in openssh dropbear stunnel sslh ws wss udpgw slowdns bhttp; do
         estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
     done
     python3 - "$DATA_FILE" "$estados" <<'PY'
@@ -2676,12 +2753,12 @@ top(YELLOW, "PROTOCOLOS DE CONEXIÓN")
 nombres = [("openssh", "OpenSSH"), ("dropbear", "Dropbear"),
            ("stunnel", "Stunnel (SSL)"), ("sslh", "SSLH multiplexor"),
            ("ws", "WebSocket"), ("udpgw", "UDPGW"),
-           ("slowdns", "SlowDNS"), ("bhttp", "BHTTP")]
+           ("slowdns", "SlowDNS"), ("bhttp", "BHTTP"), ("wss", "WebSocket+SSL")]
 for i, (clave, nombre) in enumerate(nombres, 11):
     activo = estados.get(clave) == "active"
     marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
-    puerto = svc.get(clave, {}).get("port", "-")
-    line(YELLOW, f"{i}) {nombre:<18} :{puerto:<6} {marca}")
+    puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
+    line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
 bottom(YELLOW)
 print("  0) Volver al menú principal")
 PY
@@ -2694,19 +2771,21 @@ ssh_proto_menu() {  # clave nombre
         local marca="○ apagado"; [[ "$estado" == "active" ]] && marca="● activo"
         echo
         echo "╭─ $nombre ─────────────────────────────"
-        echo "│  Estado: $marca   Puerto: $(ssh_svc_get "$clave" port)"
+        echo "│  Estado: $marca   Puertos: $(ssh_ports_get "$clave")"
         echo "│  1) Configurar / instalar"
-        echo "│  2) Encender"
-        echo "│  3) Apagar"
-        echo "│  4) Ver estado (systemctl)"
+        echo "│  2) Editar puertos"
+        echo "│  3) Encender"
+        echo "│  4) Apagar"
+        echo "│  5) Ver estado (systemctl)"
         echo "╰───────────────────────────────────────"
         echo "  0) Volver"
         read -rp "Elige: " op
         case "$op" in
             1) ssh_proto_setup "$clave" ;;
-            2) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
-            3) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
-            4) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
+            2) ssh_proto_setup "$clave" ;;
+            3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
+            4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
+            5) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -2730,6 +2809,7 @@ ssh_menu() {
             16) ssh_proto_menu udpgw "UDPGW" ;;
             17) ssh_proto_menu slowdns "SlowDNS" ;;
             18) ssh_proto_menu bhttp "BHTTP" ;;
+            19) ssh_proto_menu wss "WebSocket+SSL (WSS)" ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
