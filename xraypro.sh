@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.5"
+XRAYPRO_VERSION="3.6"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1259,6 +1259,136 @@ self_update() {
     ok "XRAYPRO actualizado. Reabriendo el menú..."
     sleep 1
     exec "$MENU_CMD"
+}
+
+write_checkuser_server() {
+    cat > "$BASE_DIR/checkuser_server.py" <<'PYEOF'
+#!/usr/bin/env python3
+# CheckUser SSH de XRAYPRO (lógica VPS-SV CHECK USER APKS):
+#  basico -> POST /checkUser {user} : fecha y días (formato 1 o 2)
+#  plus   -> POST /checkUser {user} : JSON completo (4GCheck)
+#  GET /online -> usuarios SSH conectados
+# Uso: checkuser_server.py <puerto> <datos> <modo> <formato>
+import json, subprocess, sys
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8888
+DATA = sys.argv[2] if len(sys.argv) > 2 else "/etc/xraypro/users.json"
+MODO = sys.argv[3] if len(sys.argv) > 3 else "plus"
+FORMATO = sys.argv[4] if len(sys.argv) > 4 else "1"
+
+def load():
+    try:
+        return json.load(open(DATA))
+    except Exception:
+        return {"ssh": {"users": []}}
+
+def dias(fecha):
+    if not fecha:
+        return 3650
+    try:
+        y, m, d = map(int, fecha.split("-"))
+        return (date(y, m, d) - date.today()).days
+    except Exception:
+        return 0
+
+def fecha_fmt(fecha):
+    if not fecha:
+        return ""
+    try:
+        y, m, d = fecha.split("-")
+        return f"{y}/{m}/{d}" if FORMATO == "1" else f"{d}/{m}/{y}"
+    except Exception:
+        return fecha
+
+def conexiones(nombre):
+    try:
+        out = subprocess.run(["pgrep", "-c", "-u", nombre], capture_output=True, text=True)
+        return int(out.stdout.strip() or 0)
+    except Exception:
+        return 0
+
+def buscar(nombre):
+    for u in load().get("ssh", {}).get("users", []):
+        if u.get("name") == nombre:
+            return u
+    return None
+
+def respuesta(nombre):
+    u = buscar(nombre)
+    if not u:
+        return None
+    d = dias(u.get("expiry"))
+    activo = bool(u.get("enable", True)) and d > 0
+    if MODO == "basico":
+        return {
+            "username": nombre,
+            "expiration_date": fecha_fmt(u.get("expiry")),
+            "expiration_days": d,
+            "status": "active" if activo else "expired",
+        }
+    con = conexiones(nombre)
+    return {
+        "username": nombre,
+        "status": "active" if activo else "expired",
+        "expiration_date": fecha_fmt(u.get("expiry")),
+        "expiration_days": d,
+        "limit_connections": u.get("maxConn", 1),
+        "count_connections": con,
+        "online": con > 0,
+    }
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        ruta = u.path.rstrip("/")
+        if ruta in ("/online", "/server/online"):
+            lista = []
+            for usr in load().get("ssh", {}).get("users", []):
+                c = conexiones(usr["name"])
+                if c > 0:
+                    lista.append({"username": usr["name"], "connections": c})
+            self.send_json({"online": lista, "total": len(lista)})
+            return
+        if ruta in ("/checkUser", "/checkuser"):
+            q = parse_qs(u.query)
+            nombre = (q.get("user") or [""])[0]
+            r = respuesta(nombre)
+            self.send_json(r or {"error": "user not found", "username": nombre}, 200 if r else 404)
+            return
+        self.send_json({"error": "ruta no válida"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            datos = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            datos = {}
+        if u.path.rstrip("/") in ("/checkUser", "/checkuser"):
+            nombre = datos.get("user") or datos.get("username") or ""
+            r = respuesta(nombre)
+            self.send_json(r or {"error": "user not found", "username": nombre}, 200 if r else 404)
+            return
+        self.send_json({"error": "ruta no válida"}, 404)
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+PYEOF
+    chmod 755 "$BASE_DIR/checkuser_server.py"
 }
 
 write_pyproxy() {
@@ -2832,7 +2962,7 @@ submenu_ssh_cuentas() {
         case "$op" in
             1) ssh_create_user ;; 2) ssh_list_users ;; 3) ssh_renew_user ;;
             4) ssh_change_pass ;; 5) ssh_toggle_user ;; 6) ssh_delete_user ;;
-            7) ssh_connected ;; 8) ssh_create_demo ;;
+            7) ssh_connected ;; 8) ssh_create_demo ;; 9) checkuser_menu ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
@@ -3908,12 +4038,136 @@ submenu_usuarios() {
     done
 }
 
+# ---------- CheckUser SSH (CHECK USER APKS, lógica VPS-SV) ----------
+
+checkuser_cfg_get() {  # clave
+    python3 -c "import json;d=json.load(open('$DATA_FILE'));print(d.get('ssh',{}).get('checkuser',{}).get('$1',''))"
+}
+
+checkuser_start() {  # modo puerto formato
+    local modo="$1" puerto="$2" formato="${3:-1}"
+    python3 - "$DATA_FILE" "$modo" "$puerto" "$formato" <<'PY'
+import json, sys
+f, modo, puerto, formato = sys.argv[1:5]
+data = json.load(open(f))
+data.setdefault("ssh", {})["checkuser"] = {"mode": modo, "port": int(puerto), "formato": formato, "enabled": True}
+json.dump(data, open(f, "w"), indent=2)
+PY
+    write_checkuser_server
+    cat > /etc/systemd/system/xraypro-checkuser.service <<EOF
+[Unit]
+Description=XRAYPRO CheckUser SSH
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/checkuser_server.py $puerto $DATA_FILE $modo $formato
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-checkuser >/dev/null 2>&1
+    systemctl restart xraypro-checkuser 2>/dev/null || true
+    ssh_fw_open "$puerto" tcp
+    ok "CheckUser ($modo) activado."
+    echo "URL: http://$(server_address):$puerto/checkUser"
+    echo "Onlines: http://$(server_address):$puerto/online"
+}
+
+checkuser_stop() {
+    systemctl stop xraypro-checkuser 2>/dev/null
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys
+f = sys.argv[1]; data = json.load(open(f))
+data.setdefault("ssh", {}).setdefault("checkuser", {})["enabled"] = False
+json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "CheckUser desactivado."
+}
+
+checkuser_toggle() {  # basico|plus
+    local modo="$1"
+    local activo_modo; activo_modo="$(checkuser_cfg_get mode)"
+    if systemctl is-active --quiet xraypro-checkuser 2>/dev/null && [[ "$activo_modo" == "$modo" ]]; then
+        echo "Desactivando CheckUser ($modo)..."
+        checkuser_stop
+        return
+    fi
+    echo "Activando CheckUser ($modo)..."
+    read -rp "¿Qué puerto deseas utilizar? [8888]: " puerto
+    puerto="${puerto:-8888}"
+    if ss -ltn 2>/dev/null | grep -q ":$puerto "; then
+        err "El puerto $puerto ya está en uso. Elige otro."
+        return
+    fi
+    local formato="1"
+    if [[ "$modo" == "basico" ]]; then
+        echo "Selecciona tipo de formato:"
+        echo "  1) FORMATO YYYY/MM/DD (más común)"
+        echo "  2) FORMATO DD/MM/YYYY"
+        read -rp "Opción [1]: " formato; formato="${formato:-1}"
+    fi
+    checkuser_start "$modo" "$puerto" "$formato"
+}
+
+checkuser_menu() {
+    while true; do
+        local est modo_act puerto_act
+        est="$(systemctl is-active xraypro-checkuser 2>/dev/null)"
+        modo_act="$(checkuser_cfg_get mode)"
+        puerto_act="$(checkuser_cfg_get port)"
+        local m_bas="○ apagado" m_plus="○ apagado"
+        if [[ "$est" == "active" && "$modo_act" == "basico" ]]; then m_bas="● activo"; fi
+        if [[ "$est" == "active" && "$modo_act" == "plus" ]]; then m_plus="● activo"; fi
+        python3 - "$m_bas" "$m_plus" "$puerto_act" <<'PY'
+import sys
+m_bas, m_plus, puerto = sys.argv[1:4]
+CYAN = "\033[0;36m"; GREEN = "\033[0;32m"; RED = "\033[0;31m"
+BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"
+def marca(m):
+    return f"{GREEN}{m}{OFF}" if m.startswith("●") else f"{RED}{m}{OFF}"
+print()
+print(f"{CYAN}╭─{BOLD} CHECK USER APKS {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+print(f"{CYAN}│{OFF}  {WHITE}1) Activar CheckUser (BÁSICO){OFF}   {marca(m_bas)}")
+print(f"{CYAN}│{OFF}  {WHITE}2) Activar CheckUser (PLUS){OFF}     {marca(m_plus)}")
+print(f"{CYAN}│{OFF}  {WHITE}3) Ver URL y onlines{OFF}")
+if puerto:
+    print(f"{CYAN}│{OFF}  {WHITE}Puerto actual: {puerto}{OFF}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PY
+        read -rp "¿Qué deseas realizar? " op
+        case "$op" in
+            1) checkuser_toggle basico ;;
+            2) checkuser_toggle plus ;;
+            3)
+                local p; p="$(checkuser_cfg_get port)"
+                if [[ -n "$p" ]]; then
+                    echo "CheckUser: http://$(server_address):$p/checkUser"
+                    echo "Onlines:   http://$(server_address):$p/online"
+                    echo "Conectados ahora:"
+                    curl -s --max-time 3 "http://127.0.0.1:$p/online" || echo "(sin respuesta)"
+                    echo
+                else
+                    warn "CheckUser aún no está configurado."
+                fi
+                ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
 # ---------- entrada ----------
 case "${1:-}" in
     expire-now) init_data; expire_now ;;
     refresh-services)
-        init_data; write_check_server; write_bot
+        init_data; write_check_server; write_bot; write_checkuser_server
         systemctl restart xraypro-check xraypro-bot 2>/dev/null || true
+        systemctl restart xraypro-checkuser 2>/dev/null || true
         ;;
     install)    install_all ;;
     menu|"")
