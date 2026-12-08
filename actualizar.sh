@@ -4,7 +4,7 @@
 set -u
 cd /usr/local/bin || exit 1
 A=raw.githubusercontent.com
-B=thefather12/xraypro
+B=thefather12/xraypro-script
 U=https://$A/$B/main/xraypro.sh
 echo "Descargando XRAYPRO..."
 curl -Ls -o xraypro "$U" || { echo "Error de descarga."; exit 1; }
