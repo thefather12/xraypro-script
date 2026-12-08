@@ -1233,7 +1233,7 @@ self_update() {
         err "No se pudo descargar. Revisa la conexión."
         rm -f "$tmp"; return
     fi
-    if ! bash -n "$tmp" 2>/dev/null || ! grep -q "render_menu" "$tmp"; then
+    if ! bash -n "$tmp" 2>/dev/null || ! grep -q "render_main" "$tmp"; then
         err "La descarga no llegó completa. Inténtalo otra vez."
         rm -f "$tmp"; return
     fi
