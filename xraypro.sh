@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.2"
+XRAYPRO_VERSION="3.3"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2612,6 +2612,7 @@ for i, (clave, nombre) in enumerate(nombres, 11):
     marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
     puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
     line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
+line(YELLOW, "24) Proxies Python (SIMPLE/DIRECT/GET...)")
 bottom(YELLOW)
 print("  0) Volver al menú principal")
 PY
@@ -2699,39 +2700,10 @@ for i, (clave, nombre) in enumerate(nombres, 11):
     marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
     puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
     line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
+line(YELLOW, "24) Proxies Python (SIMPLE/DIRECT/GET...)")
 bottom(YELLOW)
 print("  0) Volver al menú principal")
 PY
-}
-
-ssh_proto_menu() {  # clave nombre
-    local clave="$1" nombre="$2" unit; unit="$(ssh_proto_unit "$clave")"
-    while true; do
-        local estado; estado="$(systemctl is-active "$unit" 2>/dev/null)"
-        local marca="○ apagado"; [[ "$estado" == "active" ]] && marca="● activo"
-        echo
-        echo "╭─ $nombre ─────────────────────────────"
-        echo "│  Estado: $marca   Puertos: $(ssh_ports_get "$clave")"
-        echo "│  1) Configurar / instalar"
-        echo "│  2) Editar puertos"
-        echo "│  3) Encender"
-        echo "│  4) Apagar"
-        echo "│  5) Ver estado (systemctl)"
-        [[ "$clave" == "openvpn" ]] && echo "│  6) Generar cliente .ovpn"
-        echo "╰───────────────────────────────────────"
-        echo "  0) Volver"
-        read -rp "Elige: " op
-        case "$op" in
-            1) ssh_proto_setup "$clave" ;;
-            2) ssh_proto_setup "$clave" ;;
-            3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
-            4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
-            5) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
-            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && ssl_pydirect_auto ;;
-            0) break ;;
-            *) err "Opción no válida." ;;
-        esac
-    done
 }
 
 ssh_menu() {
