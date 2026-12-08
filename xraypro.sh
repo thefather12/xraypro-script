@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.0"
+XRAYPRO_VERSION="4.1"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2505,7 +2505,17 @@ EOF
     systemctl enable xraypro-bhttp >/dev/null 2>&1
     systemctl restart xraypro-bhttp 2>/dev/null || true
     ssh_fw_open "$port" tcp
-    ok "BHTTP en puerto $port -> SSH."
+    sleep 1
+    local estado; estado="$(systemctl is-active xraypro-bhttp 2>/dev/null)"
+    render_card cyan "BHTTP CONFIGURADO" \
+        "Estado:  $(marca_estado "$estado")" \
+        "Puerto:  $port" \
+        "Destino: SSH 127.0.0.1:$(ssh_svc_get openssh port)" \
+        "Servidor para la app: $(server_address):$port"
+    if [[ "$estado" != "active" ]]; then
+        warn "El servicio no arrancó. Registro:"
+        journalctl -u xraypro-bhttp -n 8 --no-pager 2>/dev/null | tail -8
+    fi
 }
 
 ssh_status() {
