@@ -447,7 +447,10 @@ SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "stunnel4",
              "sslh": "sslh", "ws": "xraypro-ws", "wss": "stunnel4", "udpgw": "xraypro-udpgw",
              "slowdns": "xraypro-slowdns", "bhttp": "xraypro-bhttp",
              "squid": "squid", "openvpn": "openvpn-server@xraypro",
-             "udpcustom": "xraypro-udpcustom", "hysteria": "xraypro-hysteria"}
+             "udpcustom": "xraypro-udpcustom", "hysteria": "xraypro-hysteria",
+             "py_simple": "xraypro-py_simple", "py_secured": "xraypro-py_secured",
+             "py_direct": "xraypro-py_direct", "py_openvpn": "xraypro-py_openvpn",
+             "py_get": "xraypro-py_get", "py_bypass": "xraypro-py_bypass"}
 
 def ssh_puertos(svc, nombre):
     s = svc.get(nombre, {})
@@ -1244,6 +1247,150 @@ self_update() {
     exec "$MENU_CMD"
 }
 
+write_pyproxy() {
+    cat > "$BASE_DIR/pyproxy.py" <<'PYEOF'
+#!/usr/bin/env python3
+# Proxies Python de XRAYPRO (lógica VPS-SV, Python 3):
+#  simple   -> proxy HTTP público (CONNECT y GET)
+#  secured  -> proxy HTTP solo hacia el SSH local
+#  direct   -> responde 200 y puentea a SSH (payload directo)
+#  openvpn  -> responde 200 y puentea a OpenVPN (TCP)
+#  get      -> proxy HTTP con contraseña (GETTUNEL)
+#  bypass   -> TCP bypass: destino desde X-Real-Host/Host
+# Uso: pyproxy.py <modo> <puertos> <banner> <ssh_port> <extra>
+import base64, socket, sys, threading
+
+MODO = sys.argv[1] if len(sys.argv) > 1 else "direct"
+PUERTOS = [int(p) for p in (sys.argv[2] if len(sys.argv) > 2 else "8080").split(",") if p.strip()]
+BANNER = sys.argv[3] if len(sys.argv) > 3 else "XRAYPRO"
+SSH_PORT = int(sys.argv[4]) if len(sys.argv) > 4 else 22
+EXTRA = sys.argv[5] if len(sys.argv) > 5 else ""
+
+def puente(a, b):
+    def copia(x, y):
+        try:
+            while True:
+                d = x.recv(65535)
+                if not d:
+                    break
+                y.sendall(d)
+        except OSError:
+            pass
+        try:
+            y.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    threading.Thread(target=copia, args=(a, b), daemon=True).start()
+    copia(b, a)
+
+def conectar(host, puerto):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect((host, int(puerto)))
+    s.settimeout(None)
+    return s
+
+def leer_cabecera(c):
+    datos = b""
+    c.settimeout(10)
+    while b"\r\n\r\n" not in datos and len(datos) < 16384:
+        trozo = c.recv(4096)
+        if not trozo:
+            break
+        datos += trozo
+    c.settimeout(None)
+    return datos
+
+def destino_de(datos, defecto_host="127.0.0.1", defecto_puerto=None):
+    texto = datos.decode("iso-8859-1", "ignore")
+    for linea in texto.split("\r\n"):
+        bajo = linea.lower()
+        if bajo.startswith("x-real-host:"):
+            v = linea.split(":", 1)[1].strip()
+            if ":" in v:
+                h, p = v.rsplit(":", 1)
+                return h, int(p)
+            return v, defecto_puerto or SSH_PORT
+    primera = texto.split("\r\n")[0]
+    partes = primera.split()
+    if len(partes) >= 2 and partes[0].upper() == "CONNECT" and ":" in partes[1]:
+        h, p = partes[1].rsplit(":", 1)
+        return h, int(p)
+    for linea in texto.split("\r\n"):
+        if linea.lower().startswith("host:"):
+            v = linea.split(":", 1)[1].strip()
+            if ":" in v:
+                h, p = v.rsplit(":", 1)
+                return h, int(p)
+            return v, defecto_puerto or SSH_PORT
+    return defecto_host, defecto_puerto or SSH_PORT
+
+def atiende(c):
+    try:
+        datos = leer_cabecera(c)
+        if not datos:
+            c.close(); return
+        texto = datos.decode("iso-8859-1", "ignore")
+        primera = texto.split("\r\n")[0]
+        metodo = primera.split()[0].upper() if primera.split() else ""
+        if MODO == "direct":
+            c.sendall(f"HTTP/1.1 200 {BANNER}\r\nContent-length: 0\r\n\r\n".encode())
+            destino = conectar("127.0.0.1", SSH_PORT)
+            puente(c, destino)
+        elif MODO == "openvpn":
+            c.sendall(f"HTTP/1.1 200 {BANNER}\r\nContent-length: 0\r\n\r\n".encode())
+            destino = conectar("127.0.0.1", int(EXTRA or 1194))
+            puente(c, destino)
+        elif MODO == "bypass":
+            host, puerto = destino_de(datos)
+            c.sendall(f"HTTP/1.1 200 {BANNER}\r\nContent-length: 0\r\n\r\n".encode())
+            destino = conectar(host, puerto)
+            puente(c, destino)
+        elif MODO in ("simple", "secured", "get"):
+            if MODO == "get":
+                ok = False
+                for linea in texto.split("\r\n"):
+                    if linea.lower().startswith("proxy-authorization:"):
+                        try:
+                            cred = base64.b64decode(linea.split(":", 1)[1].strip().split()[1]).decode()
+                            ok = cred.split(":", 1)[-1] == EXTRA
+                        except Exception:
+                            ok = False
+                if not ok:
+                    c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"XRAYPRO\"\r\nContent-length: 0\r\n\r\n")
+                    c.close(); return
+            host, puerto = destino_de(datos)
+            if MODO == "secured" and host not in ("127.0.0.1", "localhost"):
+                c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-length: 0\r\n\r\n")
+                c.close(); return
+            destino = conectar(host, puerto)
+            if metodo == "CONNECT":
+                c.sendall(f"HTTP/1.1 200 {BANNER}\r\n\r\n".encode())
+            else:
+                destino.sendall(datos)
+            puente(c, destino)
+    except Exception:
+        try:
+            c.close()
+        except OSError:
+            pass
+
+def escucha(puerto):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", puerto))
+    s.listen(128)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=atiende, args=(c,), daemon=True).start()
+
+for p in PUERTOS:
+    threading.Thread(target=escucha, args=(p,), daemon=True).start()
+threading.Event().wait()
+PYEOF
+    chmod 755 "$BASE_DIR/pyproxy.py"
+}
+
 write_udp_custom() {
     cat > "$BASE_DIR/udp_custom.py" <<'PYEOF'
 #!/usr/bin/env python3
@@ -1338,6 +1485,7 @@ import threading
 LISTEN_PORTS = [int(p) for p in (sys.argv[1] if len(sys.argv) > 1 else "8080").split(",") if p.strip()]
 SSH_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 SSH_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 22
+BANNER = sys.argv[4] if len(sys.argv) > 4 else "XRAYPRO"
 
 RESPUESTA = (b"HTTP/1.1 101 Switching Protocols\r\n"
              b"Upgrade: websocket\r\n"
@@ -1719,7 +1867,13 @@ for nombre, defecto in [("openssh", {"port": 22, "enabled": True}),
                         ("squid", {"port": 3128, "enabled": False}),
                         ("openvpn", {"port": 1194, "enabled": False}),
                         ("udpcustom", {"port": 36712, "enabled": False}),
-                        ("hysteria", {"port": 36713, "enabled": False})]:
+                        ("hysteria", {"port": 36713, "enabled": False}),
+                        ("py_simple", {"port": 8081, "enabled": False}),
+                        ("py_secured", {"port": 8082, "enabled": False}),
+                        ("py_direct", {"port": 80, "enabled": False}),
+                        ("py_openvpn", {"port": 8083, "enabled": False}),
+                        ("py_get", {"port": 8799, "enabled": False}),
+                        ("py_bypass", {"port": 8084, "enabled": False})]:
     svc.setdefault(nombre, defecto)
     for s in svc.values():
         s.setdefault("ports", [s.get("port", 0)])
@@ -2100,6 +2254,12 @@ gen_stunnel_conf() {
             echo "connect = 127.0.0.1:$(ssh_svc_get openssh port)"
             i=$((i+1))
         done
+        local pyd; pyd="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['services']['stunnel'].get('pydirectPort',''))" 2>/dev/null)"
+        if [[ -n "$pyd" ]]; then
+            echo "[pydirect-ssl]"
+            echo "accept = $pyd"
+            echo "connect = 127.0.0.1:18080"
+        fi
         i=1
         for p in $(ssh_ports_get wss | tr ',' ' '); do
             echo "[ws-ssl-$i]"
@@ -2175,6 +2335,7 @@ setup_wss() {
 setup_ws() {
     local lista; lista="$(ssh_ask_ports ws)"
     ssh_ports_set ws "$lista"; ssh_svc_set ws enabled True
+    read -rp "Texto del banner WS [XRAYPRO]: " banner; banner="${banner:-XRAYPRO}"
     write_ws_proxy
     cat > /etc/systemd/system/xraypro-ws.service <<EOF
 [Unit]
@@ -2183,7 +2344,7 @@ After=network.target
 
 [Service]
 User=root
-ExecStart=/usr/bin/python3 $BASE_DIR/ws_proxy.py $lista 127.0.0.1 $(ssh_svc_get openssh port)
+ExecStart=/usr/bin/python3 $BASE_DIR/ws_proxy.py $lista 127.0.0.1 $(ssh_svc_get openssh port) "$banner"
 Restart=on-failure
 
 [Install]
@@ -2227,6 +2388,136 @@ EOF
     ok "SSLH en puerto $primero (SSH+SSL+HTTP en uno)."
 }
 
+# ---------- Proxies Python (lógica VPS-SV) ----------
+
+pyproxy_setup() {  # clave modo
+    local clave="$1" modo="$2"
+    local lista; lista="$(ssh_ask_ports "$clave")"
+    ssh_ports_set "$clave" "$lista"; ssh_svc_set "$clave" enabled True
+    read -rp "Texto del banner (mini-banner) [XRAYPRO]: " banner
+    banner="${banner:-XRAYPRO}"
+    local extra=""
+    if [[ "$modo" == "get" ]]; then
+        read -rp "Contraseña del proxy GETTUNEL: " extra
+        [[ -z "$extra" ]] && { err "Necesita contraseña."; return; }
+    fi
+    if [[ "$modo" == "openvpn" ]]; then
+        read -rp "Puerto TCP de OpenVPN [1194]: " extra; extra="${extra:-1194}"
+    fi
+    python3 - "$DATA_FILE" "$clave" "$banner" "$extra" <<'PY'
+import json, sys
+f, clave, banner, extra = sys.argv[1:5]
+data = json.load(open(f))
+s = data["ssh"]["services"][clave]
+s["banner"] = banner; s["extra"] = extra
+json.dump(data, open(f, "w"), indent=2)
+PY
+    write_pyproxy
+    cat > "/etc/systemd/system/xraypro-$clave.service" <<EOF
+[Unit]
+Description=XRAYPRO Proxy Python $modo
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/pyproxy.py $modo $lista "$banner" $(ssh_svc_get openssh port) "$extra"
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "xraypro-$clave" >/dev/null 2>&1
+    systemctl restart "xraypro-$clave" 2>/dev/null || true
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    ok "Proxy Python $modo en puertos: $lista · banner: $banner"
+}
+
+pyproxy_menu() {
+    while true; do
+        local estados=""
+        for svc in py_simple py_secured py_direct py_openvpn py_get py_bypass; do
+            estados="$estados $svc:$(systemctl is-active "xraypro-$svc" 2>/dev/null)"
+        done
+        python3 - "$DATA_FILE" "$estados" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+estados = dict(p.split(":") for p in sys.argv[2].split())
+svc = data.get("ssh", {}).get("services", {})
+CYAN = "\033[0;36m"; YELLOW = "\033[0;33m"; GREEN = "\033[0;32m"
+RED = "\033[0;31m"; BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"
+def top(color, title):
+    print(f"{color}╭─{BOLD} {title} {OFF}{color}" + "─" * 46 + f"{OFF}")
+def line(color, text):
+    print(f"{color}│{OFF} {WHITE}{text}{OFF}")
+def bottom(color):
+    print(f"{color}╰" + "─" * 53 + f"{OFF}")
+print()
+top(YELLOW, "PROXIES PYTHON")
+nombres = [("py_simple", "Proxy Python SIMPLE"), ("py_secured", "Proxy Python SECURED"),
+           ("py_direct", "Proxy Python DIRECT"), ("py_openvpn", "Proxy Python OPENVPN"),
+           ("py_get", "Proxy Python GETTUNEL"), ("py_bypass", "Proxy Python TCP BYPASS")]
+for i, (clave, nombre) in enumerate(nombres, 1):
+    activo = estados.get(clave) == "active"
+    marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
+    puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
+    line(YELLOW, f"{i}) {nombre:<28} :{puertos:<12} {marca}")
+line(YELLOW, "7) Detener todos los proxies")
+bottom(YELLOW)
+print(f"  {WHITE}0) Volver{OFF}")
+PY
+        read -rp "Elige: " op
+        case "$op" in
+            1) ssh_proto_menu py_simple "Proxy Python SIMPLE" ;;
+            2) ssh_proto_menu py_secured "Proxy Python SECURED" ;;
+            3) ssh_proto_menu py_direct "Proxy Python DIRECT" ;;
+            4) ssh_proto_menu py_openvpn "Proxy Python OPENVPN" ;;
+            5) ssh_proto_menu py_get "Proxy Python GETTUNEL" ;;
+            6) ssh_proto_menu py_bypass "Proxy Python TCP BYPASS" ;;
+            7) for s in py_simple py_secured py_direct py_openvpn py_get py_bypass; do systemctl stop "xraypro-$s" 2>/dev/null; done; ok "Todos los proxies detenidos." ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+ssl_pydirect_auto() {
+    # SSL + Python Direct (auto-configuración, como VPS-SV)
+    if ! systemctl is-active --quiet xraypro-py_direct 2>/dev/null; then
+        ssh_ports_set py_direct "18080"
+        write_pyproxy
+        cat > /etc/systemd/system/xraypro-py_direct.service <<EOF
+[Unit]
+Description=XRAYPRO Proxy Python direct
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/pyproxy.py direct 18080 "XRAYPRO" $(ssh_svc_get openssh port) ""
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable xraypro-py_direct >/dev/null 2>&1
+        systemctl restart xraypro-py_direct 2>/dev/null || true
+    fi
+    ssh_apt stunnel4
+    read -rp "Puerto SSL para PyDirect [8443]: " pssl; pssl="${pssl:-8443}"
+    python3 - "$DATA_FILE" "$pssl" <<'PY'
+import json, sys
+f, p = sys.argv[1], int(sys.argv[2])
+data = json.load(open(f))
+s = data["ssh"]["services"]["stunnel"]
+s["pydirectPort"] = p
+json.dump(data, open(f, "w"), indent=2)
+PY
+    gen_stunnel_conf
+    ssh_fw_open "$pssl" tcp
+    ok "SSL+PyDirect listo: puerto SSL $pssl -> Python Direct -> SSH."
+}
+
 server_address() {
     local d; d="$(py_get domain)"
     if [[ -n "$d" && "$d" != "None" ]]; then echo "$d"; else curl -s -4 --max-time 3 https://api.ipify.org || echo "127.0.0.1"; fi
@@ -2241,6 +2532,7 @@ ssh_proto_unit() {
         wss) echo "stunnel4" ;; squid) echo "squid" ;;
         openvpn) echo "openvpn-server@xraypro" ;;
         udpcustom) echo "xraypro-udpcustom" ;; hysteria) echo "xraypro-hysteria" ;;
+        py_*) echo "xraypro-$1" ;;
     esac
 }
 
@@ -2252,6 +2544,12 @@ ssh_proto_setup() {
         slowdns) setup_slowdns ;; bhttp) setup_bhttp ;; wss) setup_wss ;;
         squid) setup_squid ;; openvpn) setup_openvpn ;;
         udpcustom) setup_udpcustom ;; hysteria) setup_hysteria ;;
+        py_simple) pyproxy_setup py_simple simple ;;
+        py_secured) pyproxy_setup py_secured secured ;;
+        py_direct) pyproxy_setup py_direct direct ;;
+        py_openvpn) pyproxy_setup py_openvpn openvpn ;;
+        py_get) pyproxy_setup py_get get ;;
+        py_bypass) pyproxy_setup py_bypass bypass ;;
     esac
 }
 
@@ -2323,6 +2621,8 @@ for o in ["1) Configurar / instalar", "2) Editar puertos", "3) Encender",
     print(f"{CYAN}│{OFF}  {WHITE}{o}{OFF}")
 if clave == "openvpn":
     print(f"{CYAN}│{OFF}  {WHITE}6) Generar cliente .ovpn{OFF}")
+if clave == "stunnel":
+    print(f"{CYAN}│{OFF}  {WHITE}6) SSL + Python Direct (auto){OFF}")
 print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
 print(f"  {WHITE}0) Volver{OFF}")
 PYEOF
@@ -2333,7 +2633,7 @@ PYEOF
             3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
             4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
             5) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
-            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente ;;
+            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && ssl_pydirect_auto ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -2413,7 +2713,7 @@ ssh_proto_menu() {  # clave nombre
             3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
             4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
             5) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
-            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente ;;
+            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && ssl_pydirect_auto ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -2442,6 +2742,7 @@ ssh_menu() {
             21) ssh_proto_menu bhttp "BHTTP" ;;
             22) ssh_proto_menu udpcustom "UDP-Custom" ;;
             23) ssh_proto_menu hysteria "UDP-Hysteria" ;;
+            24) pyproxy_menu ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
