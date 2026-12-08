@@ -2621,26 +2621,94 @@ ssh_status() {
     echo "Usuarios SSH: $n"
 }
 
-ssh_services_menu() {
+ssh_proto_unit() {
+    case "$1" in
+        openssh) echo "ssh" ;; dropbear) echo "dropbear" ;;
+        stunnel) echo "stunnel4" ;; sslh) echo "sslh" ;;
+        ws) echo "xraypro-ws" ;; udpgw) echo "xraypro-udpgw" ;;
+        slowdns) echo "xraypro-slowdns" ;; bhttp) echo "xraypro-bhttp" ;;
+    esac
+}
+
+ssh_proto_setup() {
+    case "$1" in
+        openssh) setup_openssh ;; dropbear) setup_dropbear ;;
+        stunnel) setup_stunnel ;; sslh) setup_sslh ;;
+        ws) setup_ws ;; udpgw) setup_udpgw ;;
+        slowdns) setup_slowdns ;; bhttp) setup_bhttp ;;
+    esac
+}
+
+render_ssh_menu() {
+    local estados=""
+    for svc in openssh dropbear stunnel sslh ws udpgw slowdns bhttp; do
+        estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
+    done
+    python3 - "$DATA_FILE" "$estados" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+estados = dict(p.split(":") for p in sys.argv[2].split())
+svc = data.get("ssh", {}).get("services", {})
+CYAN = "\033[0;36m"; YELLOW = "\033[0;33m"; GREEN = "\033[0;32m"
+MAGENTA = "\033[0;35m"; RED = "\033[0;31m"; BOLD = "\033[1m"; OFF = "\033[0m"
+GREY = "\033[0;37m"
+
+def top(color, title):
+    print(f"{color}╭─{BOLD} {title} {OFF}{color}" + "─" * 46 + f"{OFF}")
+
+def line(color, text):
+    print(f"{color}│{OFF} {text}{OFF}")
+
+def bottom(color):
+    print(f"{color}╰" + "─" * 53 + f"{OFF}")
+
+n_users = len(data.get("ssh", {}).get("users", []))
+print(f"  {BOLD}{CYAN}SSH / TÚNELES{OFF}   {GREY}Usuarios SSH: {n_users}{OFF}")
+print()
+top(GREEN, "USUARIOS SSH")
+for o in ["1) Crear usuario SSH", "2) Listar usuarios SSH",
+          "3) Renovar usuario SSH", "4) Cambiar contraseña",
+          "5) Bloquear / desbloquear", "6) Borrar usuario SSH",
+          "7) Ver conectados"]:
+    line(GREEN, o)
+bottom(GREEN)
+top(YELLOW, "PROTOCOLOS DE CONEXIÓN")
+nombres = [("openssh", "OpenSSH"), ("dropbear", "Dropbear"),
+           ("stunnel", "Stunnel (SSL)"), ("sslh", "SSLH multiplexor"),
+           ("ws", "WebSocket"), ("udpgw", "UDPGW"),
+           ("slowdns", "SlowDNS"), ("bhttp", "BHTTP")]
+for i, (clave, nombre) in enumerate(nombres, 11):
+    activo = estados.get(clave) == "active"
+    marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
+    puerto = svc.get(clave, {}).get("port", "-")
+    line(YELLOW, f"{i}) {nombre:<18} :{puerto:<6} {marca}")
+bottom(YELLOW)
+print("  0) Volver al menú principal")
+PY
+}
+
+ssh_proto_menu() {  # clave nombre
+    local clave="$1" nombre="$2" unit; unit="$(ssh_proto_unit "$clave")"
     while true; do
+        local estado; estado="$(systemctl is-active "$unit" 2>/dev/null)"
+        local marca="○ apagado"; [[ "$estado" == "active" ]] && marca="● activo"
         echo
-        echo "Servicios SSH / túneles:"
-        echo "  1) OpenSSH (puerto)"
-        echo "  2) Dropbear"
-        echo "  3) Stunnel (SSL)"
-        echo "  4) SSLH (multiplexor)"
-        echo "  5) WebSocket"
-        echo "  6) UDPGW"
-        echo "  7) SlowDNS"
-        echo "  8) BHTTP"
-        echo "  9) Estado de servicios"
+        echo "╭─ $nombre ─────────────────────────────"
+        echo "│  Estado: $marca   Puerto: $(ssh_svc_get "$clave" port)"
+        echo "│  1) Configurar / instalar"
+        echo "│  2) Encender"
+        echo "│  3) Apagar"
+        echo "│  4) Ver estado (systemctl)"
+        echo "╰───────────────────────────────────────"
         echo "  0) Volver"
         read -rp "Elige: " op
         case "$op" in
-            1) setup_openssh ;; 2) setup_dropbear ;; 3) setup_stunnel ;;
-            4) setup_sslh ;; 5) setup_ws ;; 6) setup_udpgw ;;
-            7) setup_slowdns ;; 8) setup_bhttp ;; 9) ssh_status ;;
-            0) break ;; *) err "Opción no válida." ;;
+            1) ssh_proto_setup "$clave" ;;
+            2) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
+            3) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
+            4) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
         esac
     done
 }
@@ -2648,24 +2716,22 @@ ssh_services_menu() {
 ssh_menu() {
     ssh_init_data
     while true; do
-        echo
-        echo "===== SSH / TÚNELES ====="
-        echo "  1) Crear usuario SSH"
-        echo "  2) Listar usuarios SSH"
-        echo "  3) Renovar usuario SSH"
-        echo "  4) Cambiar contraseña"
-        echo "  5) Bloquear / desbloquear"
-        echo "  6) Borrar usuario SSH"
-        echo "  7) Ver conectados"
-        echo "  8) Servicios (OpenSSH, Dropbear, SSL, WS, UDPGW, SlowDNS, BHTTP)"
-        echo "  9) Estado SSH"
-        echo "  0) Volver al menú principal"
+        render_ssh_menu
         read -rp "Elige: " op
         case "$op" in
             1) ssh_create_user ;; 2) ssh_list_users ;; 3) ssh_renew_user ;;
             4) ssh_change_pass ;; 5) ssh_toggle_user ;; 6) ssh_delete_user ;;
-            7) ssh_connected ;; 8) ssh_services_menu ;; 9) ssh_status ;;
-            0) break ;; *) err "Opción no válida." ;;
+            7) ssh_connected ;;
+            11) ssh_proto_menu openssh "OpenSSH" ;;
+            12) ssh_proto_menu dropbear "Dropbear" ;;
+            13) ssh_proto_menu stunnel "Stunnel (SSL)" ;;
+            14) ssh_proto_menu sslh "SSLH multiplexor" ;;
+            15) ssh_proto_menu ws "WebSocket" ;;
+            16) ssh_proto_menu udpgw "UDPGW" ;;
+            17) ssh_proto_menu slowdns "SlowDNS" ;;
+            18) ssh_proto_menu bhttp "BHTTP" ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
         esac
     done
 }
@@ -2741,7 +2807,7 @@ SECTIONS = [
                           "17) Respaldar datos", "18) Restaurar respaldo",
                           "19) Desinstalar XRAYPRO",
                           "20) Actualizar XRAYPRO (menú)", " 0) Salir"]),
-            (GREEN, "SSH / TÚNELES", ["21) Menú SSH (usuarios y protocolos)"]),
+            (GREEN, "SSH / TÚNELES", ["21) SSH y protocolos de conexión"]),
 ]
 for color, title, opts in SECTIONS:
     box_top(color, title)
