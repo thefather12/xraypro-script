@@ -19,6 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
+XRAYPRO_VERSION="3.2"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1091,7 +1092,20 @@ EOF
     systemctl enable xraypro-bot >/dev/null 2>&1
 }
 
-telegram_menu() {
+telegram_show_version() {
+    echo "Versión instalada: $XRAYPRO_VERSION"
+    local remota
+    remota="$(curl -Ls --max-time 8 "$REPO_RAW/xraypro.sh?v=$(date +%s)" | grep -m1 'XRAYPRO_VERSION=' | cut -d'"' -f2)"
+    if [[ -z "$remota" ]]; then
+        warn "No se pudo consultar la versión en línea."
+    elif [[ "$remota" == "$XRAYPRO_VERSION" ]]; then
+        ok "Estás en la versión más nueva."
+    else
+        warn "Hay una versión nueva: $remota (actualiza con la opción 7)."
+    fi
+}
+
+menu() {
     echo "Bot de Telegram: te informa del servicio y avisa"
     echo "cuando un usuario vence o agota sus GB."
     echo
@@ -2789,9 +2803,9 @@ print(n)" 2>/dev/null)"
     xray_st="$(systemctl is-active xray 2>/dev/null)"
     check_st="$(systemctl is-active xraypro-check 2>/dev/null)"
     timer_st="$(systemctl is-active xraypro-expire.timer 2>/dev/null)"
-    python3 - "$ip" "$total_xray" "$total_ssh" "$conectados" "$vencidos" "$stats" "$xray_st" "$check_st" "$timer_st" "$(py_get checkPort)" <<'PY'
+    python3 - "$ip" "$total_xray" "$total_ssh" "$conectados" "$vencidos" "$stats" "$xray_st" "$check_st" "$timer_st" "$(py_get checkPort)" "$XRAYPRO_VERSION" <<'PY'
 import sys
-ip, tx, ts, con, ven, stats, xst, cst, tst, port = sys.argv[1:11]
+ip, tx, ts, con, ven, stats, xst, cst, tst, port, VERSION = sys.argv[1:12]
 ram_total, ram_uso, cpus = stats.split()[:3]
 up = " ".join(stats.split()[3:])
 CYAN = "\033[0;36m"; YELLOW = "\033[0;33m"; GREEN = "\033[0;32m"
@@ -2816,7 +2830,7 @@ def st(s):
 
 print()
 center("X R A Y P R O", CYAN)
-center("Panel Xray + SSH por terminal", GREY)
+center(f"Panel Xray + SSH · Versión {VERSION}", GREY)
 center(f"IP {ip} · Chequeo :{port}", CYAN)
 print("─" * 54)
 print(f"  {WHITE}RAM:{OFF} {ram_total} MB ({ram_uso}% en uso)   {WHITE}CPU:{OFF} {cpus} núcleos")
@@ -2833,6 +2847,7 @@ line(CYAN, "5) 📊 Monitor de protocolos")
 line(CYAN, "6) 🤖 Bot de Telegram")
 line(CYAN, "7) 🔄 Actualizar XRAYPRO")
 line(CYAN, "8) 🗑  Desinstalar XRAYPRO")
+line(CYAN, "9) ℹ  Ver versión")
 bottom(CYAN)
 print(f"  {WHITE}0) Salir{OFF}")
 PY
@@ -3176,7 +3191,7 @@ menu() {
             4) submenu_herramientas ;;
             5) monitor_protocolos ;;
             6) telegram_menu; pause ;;
-            7) self_update ;;
+            7) self_update ;; 8) uninstall_all ;; 9) show_version; pause ;;
             8) uninstall_all ;;
             0) break ;;
             *) err "Opción no válida." ;;
