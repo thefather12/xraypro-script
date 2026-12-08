@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.8"
+XRAYPRO_VERSION="3.9"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2041,37 +2041,6 @@ json.dump(data, open(f, "w"), indent=2)
 PY
 }
 
-ssh_pick_user() {
-    python3 - "$DATA_FILE" >&2 <<'PY'
-import json, sys, time, math
-from datetime import date, datetime
-data = json.load(open(sys.argv[1])); now = time.time()
-users = data.get("ssh", {}).get("users", [])
-if not users:
-    print("  (sin usuarios SSH todavía)")
-def dias_restantes(exp):
-    if not exp:
-        return None
-    if isinstance(exp, (int, float)):
-        return int(math.ceil((exp - now) / 86400))
-    try:
-        y, m, d = map(int, str(exp).split("-"))
-        return (date(y, m, d) - date.today()).days
-    except Exception:
-        return 0
-for i, u in enumerate(users, 1):
-    dr = dias_restantes(u.get("expiry", 0))
-    dias = "sin vencimiento" if dr is None else ("VENCIDO" if dr <= 0 else f"{dr} días")
-    estado = "activo" if u.get("enable", True) else "bloqueado"
-    print(f"  {i}) {u['name']}  {dias}  conexiones máx {u.get('maxConn', 1)}  {estado}")
-PY
-    read -rp "Número de usuario: " n
-    local count; count="$(python3 -c "import json;print(len(json.load(open('$DATA_FILE'))['ssh']['users']))")"
-    if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > count )); then
-        err "Número inválido."; return 1
-    fi
-    echo $((n - 1))
-}
 
 ssh_sys_create() {  # nombre contraseña
     if id "$1" >/dev/null 2>&1; then return 1; fi
@@ -2116,8 +2085,153 @@ PY
     echo "  UDPGW: $(server_address):$(ssh_svc_get udpgw port)"
 }
 
+# ---------- Listas como submenús (estilo VPS-SV) ----------
+
+ssh_users_card() {  # imprime la tarjeta de usuarios SSH (stderr para pick)
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys, time, math
+from datetime import date
+data = json.load(open(sys.argv[1])); now = time.time()
+users = data.get("ssh", {}).get("users", [])
+CYAN = "[0;36m"; GREEN = "[0;32m"; RED = "[0;31m"; YELLOW = "[0;33m"
+BOLD = "[1m"; OFF = "[0m"; WHITE = "[1;37m"; GREY = "[0;37m"
+
+def dias_restantes(exp):
+    if not exp:
+        return None
+    if isinstance(exp, (int, float)):
+        return int(math.ceil((exp - now) / 86400))
+    try:
+        y, m, d = map(int, str(exp).split("-"))
+        return (date(y, m, d) - date.today()).days
+    except Exception:
+        return 0
+
+def fecha_txt(exp):
+    if not exp:
+        return "sin venc."
+    if isinstance(exp, (int, float)):
+        return date.fromtimestamp(exp).strftime("%d/%m/%Y")
+    try:
+        y, m, d = str(exp).split("-")
+        return f"{d}/{m}/{y}"
+    except Exception:
+        return str(exp)
+
+print()
+print(f"{CYAN}╭─{BOLD} LISTA DE USUARIOS SSH {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+print(f"{CYAN}│{OFF}  {WHITE}{'N°':<4}{'Usuario':<16}{'Vence':<12}{'Días':<7}{'Conex.':<8}Estado{OFF}")
+print(f"{CYAN}│{OFF}  {GREY}" + "─" * 52 + f"{OFF}")
+if not users:
+    print(f"{CYAN}│{OFF}  {GREY}(sin usuarios SSH todavía){OFF}")
+for i, u in enumerate(users, 1):
+    dr = dias_restantes(u.get("expiry", 0))
+    if dr is None:
+        dias = "∞"; estado = f"{GREEN}activo{OFF}" if u.get("enable", True) else f"{RED}bloqueado{OFF}"
+    elif dr <= 0:
+        dias = "0"; estado = f"{RED}VENCIDO{OFF}"
+    else:
+        dias = str(dr); estado = f"{GREEN}activo{OFF}" if u.get("enable", True) else f"{RED}bloqueado{OFF}"
+    print(f"{CYAN}│{OFF}  {WHITE}{i:<4}{u['name']:<16}{fecha_txt(u.get('expiry', 0)):<12}{dias:<7}{u.get('maxConn', 1):<8}{OFF}{estado}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PY
+}
+
+ssh_pick_user() {
+    ssh_users_card >&2
+    read -rp "Número de usuario (0 para volver): " n
+    local count; count="$(python3 -c "import json;print(len(json.load(open('$DATA_FILE')).get('ssh',{}).get('users',[])))")"
+    if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > count )); then
+        [[ "$n" != "0" ]] && err "Número inválido."
+        return 1
+    fi
+    echo $((n - 1))
+}
+
+ssh_user_detail() {  # idx
+    python3 - "$DATA_FILE" "$1" "$(server_address)" <<'PY'
+import json, sys, time, math, subprocess
+from datetime import date
+data = json.load(open(sys.argv[1])); idx = int(sys.argv[2]); server = sys.argv[3]
+u = data["ssh"]["users"][idx]
+CYAN = "[0;36m"; GREEN = "[0;32m"; RED = "[0;31m"
+BOLD = "[1m"; OFF = "[0m"; WHITE = "[1;37m"; GREY = "[0;37m"
+
+def dias_restantes(exp):
+    if not exp:
+        return None
+    if isinstance(exp, (int, float)):
+        return int(math.ceil((exp - time.time()) / 86400))
+    try:
+        y, m, d = map(int, str(exp).split("-"))
+        return (date(y, m, d) - date.today()).days
+    except Exception:
+        return 0
+
+def fecha_txt(exp):
+    if not exp:
+        return "sin vencimiento"
+    if isinstance(exp, (int, float)):
+        return date.fromtimestamp(exp).strftime("%d/%m/%Y")
+    try:
+        y, m, d = str(exp).split("-")
+        return f"{d}/{m}/{y}"
+    except Exception:
+        return str(exp)
+
+def conexiones(nombre):
+    try:
+        out = subprocess.run(["pgrep", "-c", "-u", nombre], capture_output=True, text=True)
+        return int(out.stdout.strip() or 0)
+    except Exception:
+        return 0
+
+dr = dias_restantes(u.get("expiry", 0))
+estado = "activo" if u.get("enable", True) else "bloqueado"
+if dr is not None and dr <= 0:
+    estado = "VENCIDO"
+marca = f"{GREEN}{estado}{OFF}" if estado == "activo" else f"{RED}{estado}{OFF}"
+dias = "sin vencimiento" if dr is None else f"{max(dr, 0)} días"
+svc = data.get("ssh", {}).get("services", {})
+def puertos(clave):
+    s = svc.get(clave, {})
+    return ",".join(str(p) for p in s.get("ports", [s.get("port", "-")]))
+print()
+print(f"{CYAN}╭─{BOLD} DETALLE DEL USUARIO {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+for etiqueta, valor in [
+    ("Usuario:", u["name"]),
+    ("Estado:", marca),
+    ("Vence:", fecha_txt(u.get("expiry", 0))),
+    ("Días restantes:", dias),
+    ("Conexiones máx:", str(u.get("maxConn", 1))),
+    ("Conectado ahora:", "sí" if conexiones(u["name"]) > 0 else "no"),
+    ("Servidor:", server),
+    ("Puerto SSH:", puertos("openssh")),
+    ("Puerto Dropbear:", puertos("dropbear")),
+    ("UDPGW:", puertos("udpgw")),
+]:
+    print(f"{CYAN}│{OFF}  {WHITE}{etiqueta:<18}{OFF}{valor}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PY
+}
+
 ssh_list_users() {
-    ssh_pick_user >/dev/null || true
+    while true; do
+        ssh_users_card
+        echo "  1) Ver detalle de un usuario"
+        read -rp "Elige (0 para volver): " op
+        case "$op" in
+            1)
+                local idx; idx="$(ssh_pick_user)" || continue
+                ssh_user_detail "$idx"
+                pause
+                ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
+        esac
+    done
 }
 
 ssh_renew_user() {
@@ -2125,10 +2239,18 @@ ssh_renew_user() {
     read -rp "Días a sumar [30]: " days; days="${days:-30}"
     python3 - "$DATA_FILE" "$idx" "$days" <<'PY'
 import json, sys, time
+from datetime import date, timedelta, datetime
 f, idx, days = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 data = json.load(open(f)); u = data["ssh"]["users"][idx]
-base = max(u.get("expiry", 0), int(time.time()))
-u["expiry"] = base + days * 86400
+exp = u.get("expiry", 0)
+if isinstance(exp, (int, float)) and exp > 0:
+    base = datetime.fromtimestamp(exp).date()
+elif exp:
+    y, m, d = map(int, str(exp).split("-")); base = date(y, m, d)
+else:
+    base = date.today()
+base = max(base, date.today())
+u["expiry"] = (base + timedelta(days=days)).isoformat()
 u["enable"] = True
 json.dump(data, open(f, "w"), indent=2)
 print(u["name"])
@@ -2192,12 +2314,33 @@ PY
 }
 
 ssh_connected() {
-    echo "Sesiones SSH activas:"
-    who 2>/dev/null | grep -v "root" || true
-    echo
-    echo "Procesos por usuario (sshd/dropbear):"
-    ps -eo user,comm 2>/dev/null | grep -E "sshd|dropbear" | grep -v "root" | sort | uniq -c || true
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys, subprocess
+data = json.load(open(sys.argv[1]))
+CYAN = "\033[0;36m"; GREEN = "\033[0;32m"
+BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"; GREY = "\033[0;37m"
+def conexiones(nombre):
+    try:
+        out = subprocess.run(["pgrep", "-c", "-u", nombre], capture_output=True, text=True)
+        return int(out.stdout.strip() or 0)
+    except Exception:
+        return 0
+print()
+print(f"{CYAN}╭─{BOLD} USUARIOS SSH CONECTADOS {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+print(f"{CYAN}│{OFF}  {WHITE}{'Usuario':<18}{'Sesiones':<10}Estado{OFF}")
+print(f"{CYAN}│{OFF}  {GREY}" + "─" * 52 + f"{OFF}")
+users = data.get("ssh", {}).get("users", [])
+if not users:
+    print(f"{CYAN}│{OFF}  {GREY}(sin usuarios SSH todavía){OFF}")
+for u in users:
+    c = conexiones(u["name"])
+    marca = f"{GREEN}● conectado{OFF}" if c > 0 else f"{GREY}○ desconectado{OFF}"
+    print(f"{CYAN}│{OFF}  {WHITE}{u['name']:<18}{c:<10}{OFF}{marca}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PY
 }
+
 
 # Bloquea vencidos y corta conexiones que pasan el límite.
 expire_now() {
@@ -3596,10 +3739,17 @@ list_inbounds() {
     python3 - "$DATA_FILE" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
+CYAN = "\033[0;36m"; BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"; GREY = "\033[0;37m"
+print()
+print(f"{CYAN}╭─{BOLD} LISTA DE INBOUNDS {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+print(f"{CYAN}│{OFF}  {WHITE}{'N°':<4}{'Nombre':<16}{'Protocolo':<12}{'Red':<12}{'Puerto':<8}Usuarios{OFF}")
+print(f"{CYAN}│{OFF}  {GREY}" + "─" * 52 + f"{OFF}")
 if not data["inbounds"]:
-    print("  (sin inbounds todavía)")
+    print(f"{CYAN}│{OFF}  {GREY}(sin inbounds todavía){OFF}")
 for i, ib in enumerate(data["inbounds"], 1):
-    print(f"  {i}) {ib['tag']}  {ib['protocol'].upper()} {ib['network']}  puerto {ib['port']}  host {ib.get('host','-')}  usuarios {len(ib['clients'])}")
+    print(f"{CYAN}│{OFF}  {WHITE}{i:<4}{ib['tag']:<16}{ib['protocol'].upper():<12}{ib['network']:<12}{ib['port']:<8}{len(ib['clients'])}{OFF}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
 PY
 }
 
