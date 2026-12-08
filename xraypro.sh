@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.2"
+XRAYPRO_VERSION="4.3"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1804,18 +1804,25 @@ class Session:
 
     def _produce_locked(self, upto_seq, deadline):
         # Produce chunks en orden hasta upto_seq (exclusivo).
+        # El trafico SSH es ping-pong: si ya produjimos algo en este lote,
+        # no esperar el deadline completo por los chunks vacios (eso
+        # sumaba 10 s por ronda y el kex SSH expiraba a los 20 s).
+        producidos = 0
         while self.next_produce < upto_seq:
             if self.chunk_size and len(self.buffer) >= self.chunk_size:
                 self.chunks[self.next_produce] = bytes(self.buffer[: self.chunk_size])
                 del self.buffer[: self.chunk_size]
                 self.next_produce += 1
+                producidos += 1
                 continue
             if self.buffer and (self.ssh_closed or (time.time() - self.last_data) >= FLUSH_MS):
                 self.chunks[self.next_produce] = bytes(self.buffer)
                 self.buffer = bytearray()
                 self.next_produce += 1
+                producidos += 1
                 continue
-            if self.ssh_closed or time.time() >= deadline:
+            limite = deadline if producidos == 0 else min(deadline, time.time() + 0.25)
+            if self.ssh_closed or time.time() >= limite:
                 # Sin datos: producir vacios (el cliente los salta en orden)
                 while self.next_produce < upto_seq:
                     self.chunks[self.next_produce] = b""
@@ -1854,7 +1861,7 @@ class Session:
         with self.cond:
             if self.chunk_size is None:
                 self.chunk_size = chunk_size
-            self._produce_locked(claim + count, time.time() + 10)
+            self._produce_locked(claim + count, time.time() + 0.6)
             for i in range(count):
                 seq = claim + i
                 chunk = self.chunks.get(seq, b"")
