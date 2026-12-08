@@ -333,7 +333,7 @@ create_inbound() {
         4) protocol="shadowsocks" ;; 5) protocol="socks" ;;
         6) protocol="http" ;; *) protocol="vmess" ;;
     esac
-    local network="tcp" security="none" host="" path="/"
+    local network="tcp" security="none" host="" path="/" xmode="packet-up" xpadding="default"
     if [[ "$protocol" != "shadowsocks" && "$protocol" != "socks" && "$protocol" != "http" ]]; then
         echo "Transporte:"
         echo "  1) XHTTP   2) WebSocket   3) TCP"
@@ -354,6 +354,20 @@ create_inbound() {
             read -rp "Elige [1]: " sec; sec="${sec:-1}"
             [[ "$sec" == "2" ]] && security="tls"
         fi
+        if [[ "$network" == "xhttp" ]]; then
+            echo "Mode XHTTP: 1) packet-up   2) auto   3) stream-up   4) stream-one"
+            read -rp "Elige [1]: " md; md="${md:-1}"
+            case "$md" in
+                2) xmode="auto" ;; 3) xmode="stream-up" ;; 4) xmode="stream-one" ;; *) xmode="packet-up" ;;
+            esac
+            echo "Padding XHTTP: 1) Por defecto   2) Sin padding   3) Personalizado"
+            read -rp "Elige [1]: " pd; pd="${pd:-1}"
+            case "$pd" in
+                2) xpadding="0" ;;
+                3) read -rp "Rango de padding (ej. 100-1000): " xpadding; xpadding="${xpadding:-default}" ;;
+                *) xpadding="default" ;;
+            esac
+        fi
         if [[ "$network" == "grpc" ]]; then
             read -rp "ServiceName gRPC [grpc]: " host; host="${host:-grpc}"
         elif [[ "$network" != "tcp" && "$network" != "mkcp" ]]; then
@@ -368,9 +382,9 @@ create_inbound() {
         read -rp "Destino Reality [www.microsoft.com:443]: " dest; dest="${dest:-www.microsoft.com:443}"
     fi
     local result
-    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" <<'PY'
+    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" "$xmode" "$xpadding" <<'PY'
 import json, sys, base64, os, subprocess
-f, tag, protocol, network, port, host, path, security, dest = sys.argv[1:10]
+f, tag, protocol, network, port, host, path, security, dest, xmode, xpadding = sys.argv[1:12]
 data = json.load(open(f))
 if any(ib["port"] == int(port) for ib in data["inbounds"]):
     print("PUERTO_OCUPADO"); sys.exit(0)
@@ -378,7 +392,7 @@ if any(ib["tag"] == tag for ib in data["inbounds"]):
     print("NOMBRE_OCUPADO"); sys.exit(0)
 ib = {"tag": tag, "protocol": protocol, "network": network,
       "port": int(port), "host": host, "path": path,
-      "mode": "packet-up", "clients": [], "security": security}
+      "mode": xmode, "padding": xpadding, "clients": [], "security": security}
 if protocol == "shadowsocks":
     ib["method"] = "2022-blake3-aes-128-gcm"
     ib["serverPassword"] = base64.b64encode(os.urandom(16)).decode()
@@ -855,9 +869,13 @@ def gen_config(data):
             sec = ib.get("security", "none")
             stream = {"network": net, "security": sec}
             if net == "xhttp":
+                extra = {"xmux": {"hKeepAlivePeriod": 15}}
+                pad = ib.get("padding", "")
+                if pad and pad != "default":
+                    extra["xPaddingBytes"] = pad
                 stream["xhttpSettings"] = {"host": ib.get("host", ""), "path": ib.get("path", "/"),
                                            "mode": ib.get("mode", "packet-up"),
-                                           "extra": {"xmux": {"hKeepAlivePeriod": 15}}}
+                                           "extra": extra}
             elif net == "ws":
                 stream["wsSettings"] = {"host": ib.get("host", ""), "path": ib.get("path", "/")}
             elif net == "tcp":
@@ -1114,6 +1132,32 @@ def handle_callback(token, chat, data_cb, data):
                   [btn("gRPC", "ci_net:grpc"), btn("HTTPUpgrade", "ci_net:httpupgrade"), btn("mKCP", "ci_net:mkcp")]])
     elif act == "ci_net":
         states[chat]["network"] = parts[1]
+        if parts[1] == "xhttp":
+            send(token, chat, "Mode de XHTTP:",
+                 [[btn("packet-up", "ci_mode:packet-up"), btn("auto", "ci_mode:auto")],
+                  [btn("stream-up", "ci_mode:stream-up"), btn("stream-one", "ci_mode:stream-one")]])
+            return
+        proto = states[chat]["protocol"]
+        if proto in ("vless", "trojan"):
+            send(token, chat, "Seguridad:",
+                 [[btn("Ninguna", "ci_sec:none"), btn("Reality", "ci_sec:reality"), btn("TLS", "ci_sec:tls")]])
+        elif proto == "vmess":
+            send(token, chat, "Seguridad:",
+                 [[btn("Ninguna", "ci_sec:none"), btn("TLS", "ci_sec:tls")]])
+        else:
+            states[chat]["step"] = "nombre"
+            send(token, chat, "Nombre del inbound (ej. USA-1):")
+    elif act == "ci_mode":
+        states[chat]["mode"] = parts[1]
+        send(token, chat, "Padding (relleno que disfraza el tamaño de los paquetes):",
+             [[btn("Por defecto", "ci_pad:default"), btn("Sin padding", "ci_pad:0")],
+              [btn("Personalizado", "ci_pad:custom")]])
+    elif act == "ci_pad":
+        if parts[1] == "custom":
+            states[chat]["step"] = "padding"
+            send(token, chat, "Rango de padding (ej. 100-1000):")
+            return
+        states[chat]["padding"] = parts[1]
         proto = states[chat]["protocol"]
         if proto in ("vless", "trojan"):
             send(token, chat, "Seguridad:",
@@ -1166,7 +1210,8 @@ def finish_create_inbound(token, chat, data, host):
     ib = {"tag": tag, "protocol": st["protocol"],
           "network": st["network"], "port": st["port"],
           "host": host, "path": "/",
-          "mode": "packet-up", "clients": [],
+          "mode": st.get("mode", "packet-up"), "clients": [],
+          "padding": st.get("padding", "default"),
           "security": st.get("security", "none")}
     if st["protocol"] == "shadowsocks":
         ib["method"] = "2022-blake3-aes-128-gcm"
@@ -1292,7 +1337,24 @@ def handle_text(token, chat, text, data):
         states.pop(chat, None)
         send(token, chat, f"✅ {ib['tag']} actualizado: {ib['protocol'].upper()} {ib['network'].upper()} :{ib['port']} host {ib.get('host','') or '-'}", main_menu())
     elif st["flow"] == "crear_inbound":
-        if st["step"] == "dest":
+        if st["step"] == "padding":
+            pad = text.strip()
+            import re as _re
+            if not _re.fullmatch(r"\d+(-\d+)?", pad):
+                send(token, chat, "Escribe un rango válido (ej. 100-1000):")
+                return
+            st["padding"] = pad
+            proto = st["protocol"]
+            if proto in ("vless", "trojan"):
+                send(token, chat, "Seguridad:",
+                     [[btn("Ninguna", "ci_sec:none"), btn("Reality", "ci_sec:reality"), btn("TLS", "ci_sec:tls")]])
+            elif proto == "vmess":
+                send(token, chat, "Seguridad:",
+                     [[btn("Ninguna", "ci_sec:none"), btn("TLS", "ci_sec:tls")]])
+            else:
+                st["step"] = "nombre"
+                send(token, chat, "Nombre del inbound (ej. USA-1):")
+        elif st["step"] == "dest":
             st["realityDest"] = "www.microsoft.com:443" if text.strip().lower() in ("ok", "") else text.strip()
             st["step"] = "nombre"
             send(token, chat, "Nombre del inbound (ej. USA-1):")
