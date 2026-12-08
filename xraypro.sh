@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.7"
+XRAYPRO_VERSION="3.8"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2044,13 +2044,24 @@ PY
 ssh_pick_user() {
     python3 - "$DATA_FILE" >&2 <<'PY'
 import json, sys, time, math
+from datetime import date, datetime
 data = json.load(open(sys.argv[1])); now = time.time()
 users = data.get("ssh", {}).get("users", [])
 if not users:
     print("  (sin usuarios SSH todavía)")
+def dias_restantes(exp):
+    if not exp:
+        return None
+    if isinstance(exp, (int, float)):
+        return int(math.ceil((exp - now) / 86400))
+    try:
+        y, m, d = map(int, str(exp).split("-"))
+        return (date(y, m, d) - date.today()).days
+    except Exception:
+        return 0
 for i, u in enumerate(users, 1):
-    exp = u.get("expiry", 0)
-    dias = "sin vencimiento" if not exp else ("VENCIDO" if exp <= now else f"{int(math.ceil((exp-now)/86400))} días")
+    dr = dias_restantes(u.get("expiry", 0))
+    dias = "sin vencimiento" if dr is None else ("VENCIDO" if dr <= 0 else f"{dr} días")
     estado = "activo" if u.get("enable", True) else "bloqueado"
     print(f"  {i}) {u['name']}  {dias}  conexiones máx {u.get('maxConn', 1)}  {estado}")
 PY
@@ -2091,7 +2102,7 @@ ssh_create_user() {
     if ! ssh_sys_create "$name" "$pass"; then
         err "No se pudo crear el usuario del sistema."; return
     fi
-    local expiry; expiry="$(days_to_expiry "$days")"
+    local expiry; expiry="$(python3 -c "import sys; from datetime import date, timedelta; d=int(sys.argv[1]); print((date.today()+timedelta(days=d)).isoformat() if d>0 else '')" "$days")"
     python3 - "$DATA_FILE" "$name" "$expiry" "$maxc" <<'PY'
 import json, sys
 f, name, expiry, maxc = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
@@ -3485,7 +3496,7 @@ PY
     apply_config
 }
 
-days_to_expiry() { python3 -c "import sys; from datetime import date, timedelta; d=int(sys.argv[1]); print((date.today()+timedelta(days=d)).isoformat() if d>0 else '')" "$1"; }
+days_to_expiry() { python3 -c "import time,sys; d=int(sys.argv[1]); print(int(time.time())+d*86400 if d>0 else 0)" "$1"; }
 
 
 delete_inbound() {
