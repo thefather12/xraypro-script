@@ -3192,7 +3192,6 @@ menu() {
             5) monitor_protocolos ;;
             6) telegram_menu; pause ;;
             7) self_update ;; 8) uninstall_all ;; 9) show_version; pause ;;
-            8) uninstall_all ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
