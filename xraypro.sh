@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.3"
+XRAYPRO_VERSION="3.4"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2058,14 +2058,27 @@ ssh_connected() {
 }
 
 # Bloquea vencidos y corta conexiones que pasan el límite.
+expire_now() {
+    gen_config
+    ssh_expire_check
+}
+
 ssh_expire_check() {
     ssh_init_data
     python3 - "$DATA_FILE" <<'PY' | while read -r accion nombre; do
 import json, sys, time
 data = json.load(open(sys.argv[1])); now = time.time()
+from datetime import date
 for u in data.get("ssh", {}).get("users", []):
-    exp = u.get("expiry", 0)
-    if exp and exp <= now and u.get("enable", True):
+    exp = u.get("expiry") or ""
+    vencido = False
+    if exp:
+        try:
+            y, m, d = map(int, exp.split("-"))
+            vencido = (date(y, m, d) - date.today()).days <= 0
+        except Exception:
+            vencido = False
+    if vencido and u.get("enable", True):
         print(f"bloquear {u['name']}")
 PY
         usermod -L "$nombre" 2>/dev/null || true
@@ -2693,6 +2706,24 @@ sys_stats() {
     cpus="$(nproc 2>/dev/null || echo '?')"
     up="$(uptime -p 2>/dev/null | sed 's/up //')"
     echo "$ram_total $ram_uso $cpus $up"
+}
+
+render_submenu() {  # color titulo opcion1 opcion2...
+    local color="$1" titulo="$2"; shift 2
+    python3 - "$color" "$titulo" "$@" <<'PYEOF'
+import sys
+color, titulo, opts = sys.argv[1], sys.argv[2], sys.argv[3:]
+COLORES = {"cyan": "\033[0;36m", "yellow": "\033[0;33m", "green": "\033[0;32m",
+           "magenta": "\033[0;35m", "red": "\033[0;31m"}
+C = COLORES.get(color, "\033[0;36m")
+BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"
+print()
+print(f"{C}╭─{BOLD} {titulo} {OFF}{C}" + "─" * 46 + f"{OFF}")
+for o in opts:
+    print(f"{C}│{OFF} {WHITE}{o}{OFF}")
+print(f"{C}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PYEOF
 }
 
 render_main() {
