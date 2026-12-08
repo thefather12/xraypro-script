@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.6"
+XRAYPRO_VERSION="3.7"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -56,8 +56,10 @@ import json, sys
 data = json.load(open(sys.argv[1]))
 cur = data
 for part in sys.argv[2].split("."):
-    cur = cur[part]
-print(cur)
+    if not isinstance(cur, dict):
+        cur = ""; break
+    cur = cur.get(part, "")
+print(cur if cur is not None else "")
 PY
 }
 
@@ -114,8 +116,10 @@ def load():
 def dias(fecha):
     if not fecha:
         return 3650
+    if isinstance(fecha, (int, float)):
+        return max(0, int((fecha - __import__("time").time()) // 86400))
     try:
-        y, m, d = map(int, fecha.split("-"))
+        y, m, d = map(int, str(fecha).split("-"))
         return (date(y, m, d) - date.today()).days
     except Exception:
         return 0
@@ -1106,39 +1110,23 @@ telegram_show_version() {
 }
 
 menu() {
-    echo "Bot de Telegram: te informa del servicio y avisa"
-    echo "cuando un usuario vence o agota sus GB."
-    echo
-    echo "1) Configurar token y chat"
-    echo "2) Enviar mensaje de prueba"
-    echo "3) Estado del bot"
-    echo "0) Volver"
-    read -rp "Elige: " o
-    case "$o" in
-        1)
-            echo "Crea el bot con @BotFather en Telegram (/newbot)"
-            echo "y copia el token. Tu chat ID lo ves con @userinfobot."
-            read -rp "Token del bot: " token
-            read -rp "Tu chat ID: " chat
-            python3 - "$DATA_FILE" "$token" "$chat" <<'PY'
-import json, sys
-f = sys.argv[1]; data = json.load(open(f))
-data["telegram"] = {"token": sys.argv[2], "chatId": sys.argv[3]}
-json.dump(data, open(f, "w"), indent=2)
-PY
-            write_bot
-            systemctl restart xraypro-bot
-            telegram_send "✅ Bot XRAYPRO conectado. Escribe /estado para ver el servicio."
-            ok "Bot configurado. Revisa tu Telegram: debe llegar el mensaje de conexión."
-            ;;
-        2)
-            telegram_send "🔔 Prueba de XRAYPRO: el bot funciona."
-            ok "Mensaje de prueba enviado (si el token y el chat están bien)."
-            ;;
-        3)
-            echo "Bot: $(systemctl is-active xraypro-bot)"
-            ;;
-    esac
+    while true; do
+        clear
+        render_main
+        read -rp "Elige una opción: " choice
+        case "$choice" in
+            1) submenu_ssh_cuentas ;;
+            2) submenu_xray ;;
+            3) ssh_menu ;;
+            4) submenu_herramientas ;;
+            5) monitor_protocolos ;;
+            6) telegram_menu; pause ;;
+            7) self_update ;;
+            8) uninstall_all ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
+        esac
+    done
 }
 
 # ---------- servicio ----------
@@ -1288,8 +1276,10 @@ def load():
 def dias(fecha):
     if not fecha:
         return 3650
+    if isinstance(fecha, (int, float)):
+        return max(0, int((fecha - __import__("time").time()) // 86400))
     try:
-        y, m, d = map(int, fecha.split("-"))
+        y, m, d = map(int, str(fecha).split("-"))
         return (date(y, m, d) - date.today()).days
     except Exception:
         return 0
@@ -1996,8 +1986,16 @@ ssh_init_data() {
 import json, sys
 f = sys.argv[1]
 data = json.load(open(f))
+data.setdefault("domain", "")
 ssh = data.setdefault("ssh", {})
 ssh.setdefault("users", [])
+from datetime import datetime
+for u in ssh["users"]:
+    e = u.get("expiry")
+    if isinstance(e, (int, float)) and e > 0:
+        u["expiry"] = datetime.fromtimestamp(e).date().isoformat()
+    elif e == 0:
+        u["expiry"] = ""
 svc = ssh.setdefault("services", {})
 for nombre, defecto in [("openssh", {"port": 22, "enabled": True}),
                         ("dropbear", {"port": 2222, "enabled": False}),
@@ -2026,7 +2024,7 @@ PY
 }
 
 ssh_svc_get() {  # nombre campo
-    python3 -c "import json,sys;d=json.load(open('$DATA_FILE'));print(d['ssh']['services']['$1']['$2'])"
+    python3 -c "import json,sys;d=json.load(open('$DATA_FILE'));print(d.get('ssh',{}).get('services',{}).get('$1',{}).get('$2',''))"
 }
 
 ssh_svc_set() {  # nombre campo valor
@@ -2072,6 +2070,7 @@ ssh_sys_create() {  # nombre contraseña
 }
 
 ssh_create_user() {
+    ssh_init_data
     read -rp "Nombre de usuario SSH: " name
     [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] || { err "Nombre no válido (minúsculas, números, - y _)."; return; }
     if python3 -c "import json,sys;d=json.load(open('$DATA_FILE'));sys.exit(0 if any(u['name']=='$name' for u in d['ssh']['users']) else 1)"; then
@@ -2082,6 +2081,8 @@ ssh_create_user() {
     local pass
     if [[ "$opt" == "2" ]]; then
         read -rp "Contraseña: " pass
+    elif [[ "$opt" != "1" ]]; then
+        pass="$opt"
     else
         pass="$(python3 -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(10)))")"
     fi
@@ -2093,7 +2094,7 @@ ssh_create_user() {
     local expiry; expiry="$(days_to_expiry "$days")"
     python3 - "$DATA_FILE" "$name" "$expiry" "$maxc" <<'PY'
 import json, sys
-f, name, expiry, maxc = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+f, name, expiry, maxc = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 data = json.load(open(f))
 data["ssh"]["users"].append({"name": name, "expiry": expiry, "enable": True, "maxConn": maxc})
 json.dump(data, open(f, "w"), indent=2)
@@ -2957,7 +2958,8 @@ submenu_ssh_cuentas() {
             "5) Bloquear / desbloquear" \
             "6) Borrar usuario SSH" \
             "7) Ver conectados" \
-            "8) Crear demo (temporal)"
+            "8) Crear demo (temporal)" \
+            "9) CheckUser SSH"
         read -rp "Elige: " op
         case "$op" in
             1) ssh_create_user ;; 2) ssh_list_users ;; 3) ssh_renew_user ;;
@@ -3259,24 +3261,6 @@ monitor_protocolos() {
     done
 }
 
-menu() {
-    while true; do
-        clear
-        render_main
-        read -rp "Elige una opción: " choice
-        case "$choice" in
-            1) submenu_ssh_cuentas ;;
-            2) submenu_xray ;;
-            3) ssh_menu ;;
-            4) submenu_herramientas ;;
-            5) monitor_protocolos ;;
-            6) telegram_menu; pause ;;
-            7) self_update ;; 8) uninstall_all ;; 9) show_version; pause ;;
-            0) break ;;
-            *) err "Opción no válida." ;;
-        esac
-    done
-}
 
 add_user() {
     local idx; idx="$(pick_inbound)" || return
@@ -3501,65 +3485,8 @@ PY
     apply_config
 }
 
-days_to_expiry() { python3 -c "import time,sys; d=int(sys.argv[1]); print(int(time.time())+d*86400 if d>0 else 0)" "$1"; }
+days_to_expiry() { python3 -c "import sys; from datetime import date, timedelta; d=int(sys.argv[1]); print((date.today()+timedelta(days=d)).isoformat() if d>0 else '')" "$1"; }
 
-add_user() {
-    local idx; idx="$(pick_inbound)" || return
-    [[ "$idx" =~ ^[0-9]+$ ]] || { err "Inbound no válido."; return; }
-    read -rp "Nombre del usuario: " name
-    [[ -z "$name" ]] && { err "El nombre no puede ir vacío."; return; }
-    local protocol
-    protocol="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['inbounds'][$idx]['protocol'])")"
-    local uuid
-    if [[ "$protocol" == "vmess" || "$protocol" == "vless" ]]; then
-        echo "UUID: 1) Generar uno nuevo   2) Pegar uno existente"
-        read -rp "Elige [1]: " opt; opt="${opt:-1}"
-        if [[ "$opt" == "2" ]]; then
-            read -rp "Pega el UUID: " uuid
-        else
-            uuid="$(gen_uuid)"
-        fi
-    elif [[ "$protocol" == "shadowsocks" ]]; then
-        echo "Contraseña Shadowsocks: 1) Generar   2) Pegar (base64 16/32 bytes)"
-        read -rp "Elige [1]: " opt; opt="${opt:-1}"
-        if [[ "$opt" == "2" ]]; then
-            read -rp "Pega la contraseña: " uuid
-        else
-            uuid="$(python3 -c "import base64,os;print(base64.b64encode(os.urandom(16)).decode())")"
-        fi
-    else
-        echo "Contraseña: 1) Generar   2) Pegar una"
-        read -rp "Elige [1]: " opt; opt="${opt:-1}"
-        if [[ "$opt" == "2" ]]; then
-            read -rp "Pega la contraseña: " uuid
-        else
-            uuid="$(gen_uuid)"
-        fi
-    fi
-    read -rp "Días de vigencia (0 = sin vencimiento) [30]: " days; days="${days:-30}"
-    read -rp "Cantidad de GB (0 = ilimitado) [0]: " gb; gb="${gb:-0}"
-    local expiry; expiry="$(days_to_expiry "$days")"
-    python3 - "$DATA_FILE" "$idx" "$name" "$uuid" "$expiry" "$gb" <<'PY'
-import json, sys
-f, idx, name, uuid, expiry, gb = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6])
-data = json.load(open(f))
-for ib in data["inbounds"]:
-    for c in ib["clients"]:
-        if c["uuid"].lower() == uuid.lower():
-            print("UUID_REPETIDO"); sys.exit(0)
-data["inbounds"][idx]["clients"].append(
-    {"name": name, "uuid": uuid, "expiry": expiry, "enable": True,
-     "quotaGB": gb, "usedBytes": 0})
-json.dump(data, open(f, "w"), indent=2)
-print("OK")
-PY
-    ok "Usuario creado: $name"
-    echo -e "  Credencial: ${GREEN}$uuid${PLAIN}"
-    if [[ "$days" != "0" ]]; then echo "  Vence en $days días."; else echo "  Sin vencimiento."; fi
-    if [[ "$gb" != "0" ]]; then echo "  Cuota: $gb GB."; else echo "  GB ilimitados."; fi
-    apply_config
-    print_user_link "$idx" "$uuid"
-}
 
 delete_inbound() {
     local idx; idx="$(pick_inbound)" || return
@@ -3653,65 +3580,6 @@ config = {
 
 gen_uuid() { cat /proc/sys/kernel/random/uuid; }
 
-days_to_expiry() { python3 -c "import time,sys; d=int(sys.argv[1]); print(int(time.time())+d*86400 if d>0 else 0)" "$1"; }
-
-add_user() {
-    local idx; idx="$(pick_inbound)" || return
-    [[ "$idx" =~ ^[0-9]+$ ]] || { err "Inbound no válido."; return; }
-    read -rp "Nombre del usuario: " name
-    [[ -z "$name" ]] && { err "El nombre no puede ir vacío."; return; }
-    local protocol
-    protocol="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['inbounds'][$idx]['protocol'])")"
-    local uuid
-    if [[ "$protocol" == "vmess" || "$protocol" == "vless" ]]; then
-        echo "UUID: 1) Generar uno nuevo   2) Pegar uno existente"
-        read -rp "Elige [1]: " opt; opt="${opt:-1}"
-        if [[ "$opt" == "2" ]]; then
-            read -rp "Pega el UUID: " uuid
-        else
-            uuid="$(gen_uuid)"
-        fi
-    elif [[ "$protocol" == "shadowsocks" ]]; then
-        echo "Contraseña Shadowsocks: 1) Generar   2) Pegar (base64 16/32 bytes)"
-        read -rp "Elige [1]: " opt; opt="${opt:-1}"
-        if [[ "$opt" == "2" ]]; then
-            read -rp "Pega la contraseña: " uuid
-        else
-            uuid="$(python3 -c "import base64,os;print(base64.b64encode(os.urandom(16)).decode())")"
-        fi
-    else
-        echo "Contraseña: 1) Generar   2) Pegar una"
-        read -rp "Elige [1]: " opt; opt="${opt:-1}"
-        if [[ "$opt" == "2" ]]; then
-            read -rp "Pega la contraseña: " uuid
-        else
-            uuid="$(gen_uuid)"
-        fi
-    fi
-    read -rp "Días de vigencia (0 = sin vencimiento) [30]: " days; days="${days:-30}"
-    read -rp "Cantidad de GB (0 = ilimitado) [0]: " gb; gb="${gb:-0}"
-    local expiry; expiry="$(days_to_expiry "$days")"
-    python3 - "$DATA_FILE" "$idx" "$name" "$uuid" "$expiry" "$gb" <<'PY'
-import json, sys
-f, idx, name, uuid, expiry, gb = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6])
-data = json.load(open(f))
-for ib in data["inbounds"]:
-    for c in ib["clients"]:
-        if c["uuid"].lower() == uuid.lower():
-            print("UUID_REPETIDO"); sys.exit(0)
-data["inbounds"][idx]["clients"].append(
-    {"name": name, "uuid": uuid, "expiry": expiry, "enable": True,
-     "quotaGB": gb, "usedBytes": 0})
-json.dump(data, open(f, "w"), indent=2)
-print("OK")
-PY
-    ok "Usuario creado: $name"
-    echo -e "  Credencial: ${GREEN}$uuid${PLAIN}"
-    if [[ "$days" != "0" ]]; then echo "  Vence en $days días."; else echo "  Sin vencimiento."; fi
-    if [[ "$gb" != "0" ]]; then echo "  Cuota: $gb GB."; else echo "  GB ilimitados."; fi
-    apply_config
-    print_user_link "$idx" "$uuid"
-}
 
 list_inbounds() {
     python3 - "$DATA_FILE" <<'PY'
@@ -4159,6 +4027,22 @@ PY
         esac
         pause
     done
+}
+
+show_version() {
+    echo "XRAYPRO instalado: versión $XRAYPRO_VERSION"
+    local remota
+    remota="$(curl -s --max-time 5 "$REPO_RAW/xraypro.sh" | grep -m1 'XRAYPRO_VERSION=' | cut -d'"' -f2)"
+    if [[ -n "$remota" ]]; then
+        echo "Versión disponible en el repositorio: $remota"
+        if [[ "$remota" != "$XRAYPRO_VERSION" ]]; then
+            echo "Hay una versión nueva. Actualiza con la opción 7."
+        else
+            echo "Estás en la versión más reciente."
+        fi
+    else
+        echo "(No se pudo consultar el repositorio.)"
+    fi
 }
 
 # ---------- entrada ----------
