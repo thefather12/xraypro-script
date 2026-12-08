@@ -734,6 +734,7 @@ telegram_send() {
 }
 
 expire_now() {
+    ssh_expire_check 2>/dev/null || true
     # Lo corre el timer cada 5 minutos: acumula el consumo de
     # GB, regenera la config sin vencidos ni agotados, avisa
     # por Telegram y reinicia Xray solo si algo cambió.
@@ -982,7 +983,8 @@ def user_info(c):
 def main_menu():
     return [[btn("📊 Estado", "estado"), btn("👥 Usuarios", "usuarios")],
             [btn("➕ Crear usuario", "crear_usuario"), btn("🔌 Inbounds", "inbounds")],
-            [btn("🔄 Reiniciar Xray", "reiniciar"), btn("📈 Consumo total", "consumo")]]
+            [btn("🔐 SSH", "ssh_menu"), btn("🔄 Reiniciar Xray", "reiniciar")],
+            [btn("📈 Consumo total", "consumo")]]
 
 def estado_text(data):
     total = sum(len(ib["clients"]) for ib in data.get("inbounds", []))
@@ -993,6 +995,36 @@ def estado_text(data):
     for ib in data.get("inbounds", []):
         lines.append(f"• {ib['tag']} {ib['protocol'].upper()} :{ib['port']} ({len(ib['clients'])} usuarios)")
     return "\n".join(lines)
+
+
+# ---------- SSH ----------
+SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "stunnel4",
+             "sslh": "sslh", "ws": "xraypro-ws", "udpgw": "xraypro-udpgw",
+             "slowdns": "xraypro-slowdns", "bhttp": "xraypro-bhttp"}
+
+def ssh_users(data):
+    return data.setdefault("ssh", {}).setdefault("users", [])
+
+def ssh_info(u):
+    now = time.time()
+    exp = u.get("expiry", 0)
+    dias = "sin vencimiento" if not exp else ("VENCIDO" if exp <= now else f"{int(math.ceil((exp-now)/86400))} días")
+    estado = "activo" if u.get("enable", True) else "bloqueado"
+    return f"{u['name']}\n⏳ {dias} · conexiones máx {u.get('maxConn', 1)} · {estado}"
+
+def ssh_estado_text(data):
+    svc = data.get("ssh", {}).get("services", {})
+    lines = ["🔐 SSH / túneles"]
+    for nombre, unit in SSH_UNITS.items():
+        r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+        estado = "activo" if r.stdout.strip() == "active" else "apagado"
+        puerto = svc.get(nombre, {}).get("port", "-")
+        lines.append(f"• {nombre}: puerto {puerto} ({estado})")
+    lines.append(f"Usuarios SSH: {len(ssh_users(data))}")
+    return "\n".join(lines)
+
+def ssh_sys(nombre, *args):
+    return subprocess.run([nombre, *args], capture_output=True)
 
 states = {}
 
@@ -1077,6 +1109,96 @@ def handle_callback(token, chat, data_cb, data):
             send(token, chat, "Pega el UUID de la app (el de la tarjeta UUID V2RAY):")
         else:
             send(token, chat, "Pega la contraseña:")
+
+    elif act == "ssh_menu":
+        rows = [[btn("👥 Usuarios SSH", "ssh_usuarios"), btn("➕ Crear usuario SSH", "ssh_crear")],
+                [btn("📊 Estado SSH", "ssh_estado"), btn("🔌 Servicios", "ssh_servicios")],
+                [btn("⬅ Menú", "menu")]]
+        send(token, chat, "🔐 SSH / túneles:", rows)
+    elif act == "ssh_estado":
+        send(token, chat, ssh_estado_text(data), main_menu())
+    elif act == "ssh_servicios":
+        svc = data.get("ssh", {}).get("services", {})
+        rows = []
+        for nombre, unit in SSH_UNITS.items():
+            r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+            icono = "🟢" if r.stdout.strip() == "active" else "🔴"
+            rows.append([btn(f"{icono} {nombre} :{svc.get(nombre, {}).get('port', '-')}", f"ssh_svc:{nombre}")])
+        rows.append([btn("⬅ SSH", "ssh_menu")])
+        send(token, chat, "Toca un servicio para encenderlo/apagarlo (la configuración de puertos se hace en el menú SSH de la terminal):", rows)
+    elif act == "ssh_svc":
+        nombre = parts[1]
+        unit = SSH_UNITS[nombre]
+        r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True)
+        if r.stdout.strip() == "active":
+            subprocess.run(["systemctl", "stop", unit], capture_output=True)
+            send(token, chat, f"🔴 {nombre} apagado.", main_menu())
+        else:
+            subprocess.run(["systemctl", "start", unit], capture_output=True)
+            send(token, chat, f"🟢 {nombre} encendido (si no arranca, configúralo primero en el menú SSH de la terminal).", main_menu())
+    elif act == "ssh_usuarios":
+        rows = [[btn(u["name"], f"sshu:{i}")] for i, u in enumerate(ssh_users(data))]
+        rows.append([btn("➕ Crear usuario SSH", "ssh_crear"), btn("⬅ SSH", "ssh_menu")])
+        send(token, chat, "Usuarios SSH:", rows)
+    elif act == "sshu":
+        i = int(parts[1])
+        u = ssh_users(data)[i]
+        rows = [[btn("➕30 días", f"ssh_renovar:{i}"), btn("🔑 Contraseña", f"ssh_pass:{i}")],
+                [btn("⏯ Bloquear/Desbloquear", f"ssh_toggle:{i}")],
+                [btn("🗑 Borrar", f"ssh_borrar:{i}"), btn("⬅ Usuarios SSH", "ssh_usuarios")]]
+        send(token, chat, ssh_info(u), rows)
+    elif act == "ssh_renovar":
+        i = int(parts[1])
+        u = ssh_users(data)[i]
+        u["expiry"] = max(u.get("expiry", 0), int(time.time())) + 30 * 86400
+        u["enable"] = True
+        save(data)
+        ssh_sys("usermod", "-U", u["name"])
+        send(token, chat, f"✅ {u['name']} renovado +30 días.", main_menu())
+    elif act == "ssh_toggle":
+        i = int(parts[1])
+        u = ssh_users(data)[i]
+        u["enable"] = not u.get("enable", True)
+        save(data)
+        if u["enable"]:
+            ssh_sys("usermod", "-U", u["name"])
+        else:
+            ssh_sys("usermod", "-L", u["name"])
+            ssh_sys("pkill", "-u", u["name"])
+        send(token, chat, f"{u['name']}: {'activo' if u['enable'] else 'bloqueado'}.", main_menu())
+    elif act == "ssh_borrar":
+        i = int(parts[1])
+        u = ssh_users(data)[i]
+        send(token, chat, f"¿Borrar el usuario SSH {u['name']}?",
+             [[btn("✅ Sí, borrar", f"ssh_borrar_ok:{i}"), btn("❌ No", "ssh_usuarios")]])
+    elif act == "ssh_borrar_ok":
+        i = int(parts[1])
+        u = ssh_users(data).pop(i)
+        save(data)
+        ssh_sys("pkill", "-u", u["name"])
+        ssh_sys("userdel", "-r", u["name"])
+        send(token, chat, f"🗑 {u['name']} borrado.", main_menu())
+    elif act == "ssh_pass":
+        states[chat] = {"flow": "ssh_pass", "i": int(parts[1])}
+        send(token, chat, "Nueva contraseña:",
+             [[btn("🎲 Generar", "ssh_pass_gen")]])
+    elif act == "ssh_pass_gen":
+        import secrets, string
+        i = states[chat]["i"]
+        u = ssh_users(data)[i]
+        nueva = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+        subprocess.run(["chpasswd"], input=f"{u['name']}:{nueva}", text=True, capture_output=True)
+        states.pop(chat, None)
+        send(token, chat, f"🔑 {u['name']}: {nueva}", main_menu())
+    elif act == "ssh_crear":
+        states[chat] = {"flow": "ssh_crear", "step": "nombre"}
+        send(token, chat, "Nombre de usuario SSH (minúsculas):")
+
+    elif act == "ssh_crear_gen":
+        import secrets, string
+        states[chat]["pass"] = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+        states[chat]["step"] = "dias"
+        send(token, chat, "Días de vigencia (0 = sin vencimiento):")
     elif act == "inbounds":
         rows = [[btn(f"{ib['tag']} :{ib['port']}", f"ib:{i}")] for i, ib in enumerate(data["inbounds"])]
         rows.append([btn("➕ Crear inbound", "crear_inbound"), btn("⬅ Menú", "menu")])
@@ -1313,6 +1435,58 @@ def handle_text(token, chat, text, data):
                 send(token, chat, "Esa credencial ya está en uso por otro usuario. Pega otra:")
                 return
             finish_create_user(token, chat, data, u)
+
+    elif st["flow"] == "ssh_pass":
+        u = ssh_users(data)[st["i"]]
+        subprocess.run(["chpasswd"], input=f"{u['name']}:{text.strip()}", text=True, capture_output=True)
+        states.pop(chat, None)
+        send(token, chat, f"🔑 Contraseña de {u['name']} cambiada.", main_menu())
+    elif st["flow"] == "ssh_crear":
+        if st["step"] == "nombre":
+            nombre = text.strip()
+            import re as _re
+            if not _re.fullmatch(r"[a-z_][a-z0-9_-]*", nombre):
+                send(token, chat, "Nombre no válido (minúsculas, números, - y _):")
+                return
+            if any(u["name"] == nombre for u in ssh_users(data)):
+                send(token, chat, "Ese usuario ya existe. Escribe otro:")
+                return
+            st["nombre"] = nombre
+            st["step"] = "pass"
+            send(token, chat, "Contraseña:", [[btn("🎲 Generar", "ssh_crear_gen")]])
+        elif st["step"] == "pass":
+            st["pass"] = text.strip()
+            st["step"] = "dias"
+            send(token, chat, "Días de vigencia (0 = sin vencimiento):")
+        elif st["step"] == "dias":
+            try:
+                st["dias"] = int(text)
+            except ValueError:
+                send(token, chat, "Escribe solo el número de días (ej. 30):")
+                return
+            st["step"] = "maxc"
+            send(token, chat, "Conexiones simultáneas máximas:")
+        elif st["step"] == "maxc":
+            try:
+                maxc = int(text)
+            except ValueError:
+                send(token, chat, "Escribe solo el número (ej. 1):")
+                return
+            nombre = st["nombre"]
+            r = ssh_sys("useradd", "-m", "-s", "/bin/false", nombre)
+            if r.returncode != 0:
+                states.pop(chat, None)
+                send(token, chat, "No se pudo crear el usuario del sistema.", main_menu())
+                return
+            subprocess.run(["chpasswd"], input=f"{nombre}:{st['pass']}", text=True, capture_output=True)
+            u = {"name": nombre,
+                 "expiry": int(time.time()) + st["dias"] * 86400 if st["dias"] > 0 else 0,
+                 "enable": True, "maxConn": maxc}
+            ssh_users(data).append(u)
+            save(data)
+            states.pop(chat, None)
+            svc = data.get("ssh", {}).get("services", {})
+            send(token, chat, f"✅ Usuario SSH creado: {nombre}\n🔑 {st['pass']}\nServidor: {server_addr(data)}:{svc.get('openssh', {}).get('port', 22)}\nUDPGW: {svc.get('udpgw', {}).get('port', 7300)}", main_menu())
     elif st["flow"] == "ib_edit":
         ib = data["inbounds"][st["i"]]
         if st["campo"] == "nombre":
@@ -1404,6 +1578,14 @@ def check_alerts(token, chat, data):
                 c["notified3d"] = True; changed = True
             if exp and exp - now > 3 * 86400:
                 c["notified3d"] = False
+    for u in data.get("ssh", {}).get("users", []):
+        exp = u.get("expiry", 0)
+        if exp and 0 < exp - now <= 3 * 86400 and not u.get("notified3d"):
+            dias = int(math.ceil((exp - now) / 86400))
+            send(token, chat, f"⏰ SSH: {u['name']} vence en {dias} día(s).")
+            u["notified3d"] = True; changed = True
+        if exp and exp - now > 3 * 86400:
+            u["notified3d"] = False
     if changed:
         save(data)
 
@@ -1612,6 +1794,882 @@ self_update() {
     exec "$MENU_CMD"
 }
 
+write_ws_proxy() {
+    cat > "$BASE_DIR/ws_proxy.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""Proxy WebSocket -> SSH para XRAYPRO.
+Responde 101 Switching Protocols y puentea el flujo crudo
+hacia el SSH local. Compatible con apps tipo HTTP Injector
+y con el modo HTTP Proxy de TURBO-VPN.
+Uso: python3 ws_proxy.py [puerto] [ssh_host] [ssh_port]"""
+import socket
+import sys
+import threading
+
+LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
+SSH_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
+SSH_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 22
+
+RESPUESTA = (b"HTTP/1.1 101 Switching Protocols\r\n"
+             b"Upgrade: websocket\r\n"
+             b"Connection: Upgrade\r\n\r\n")
+
+
+def puente(a, b):
+    try:
+        while True:
+            datos = a.recv(65536)
+            if not datos:
+                break
+            b.sendall(datos)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def atiende(cliente):
+    try:
+        cliente.settimeout(15)
+        peticion = b""
+        while b"\r\n\r\n" not in peticion and len(peticion) < 16384:
+            trozo = cliente.recv(4096)
+            if not trozo:
+                return
+            peticion += trozo
+        cliente.sendall(RESPUESTA)
+        cliente.settimeout(None)
+        destino = socket.create_connection((SSH_HOST, SSH_PORT), timeout=10)
+        t = threading.Thread(target=puente, args=(cliente, destino), daemon=True)
+        t.start()
+        puente(destino, cliente)
+    except OSError:
+        pass
+    finally:
+        try:
+            cliente.close()
+        except OSError:
+            pass
+
+
+def main():
+    servidor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    servidor.bind(("0.0.0.0", LISTEN_PORT))
+    servidor.listen(128)
+    while True:
+        cliente, _ = servidor.accept()
+        threading.Thread(target=atiende, args=(cliente,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod 755 "$BASE_DIR/ws_proxy.py"
+}
+
+write_bhttp_server() {
+    cat > "$BASE_DIR/bhttp_server.py" <<'PYEOF'
+#!/usr/bin/env python3
+# Servidor BHTTP (protocolo BTUN/BHP1) compatible con el bridge BhttpBridge
+# de Fenix/TURBO-VPN. Recibe frames binarios por TCP, rearma el flujo SSH
+# por sesion (sid) y lo pasa a un servidor SSH local.
+#
+# Uso: python3 bhttp_server.py [puerto] [ssh_host] [ssh_port]
+#   puerto   : puerto de escucha BHTTP (defecto 8082)
+#   ssh_host : host del SSH destino (defecto 127.0.0.1)
+#   ssh_port : puerto del SSH destino (defecto 22)
+#
+# Protocolo (del cliente BhttpBridge):
+#   Peticion : [mode:1][sid:16][seq:8 BE][len:4 BE][payload]
+#   Respuesta: [status:1][len:4 BE][body]   status 0=OK, 2=DATA
+#   crypt(data,mode,seq,dir): XOR con SHA256(sid||mode||seq||dir||bloque)
+#   mode 0 probe, 1 upload (seq 0 vacio = registro), 3 batch download, 4 ack
+import hashlib
+import socket
+import struct
+import sys
+import threading
+import time
+
+LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8082
+SSH_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
+SSH_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 22
+
+MAX_PAYLOAD = 2 * 1024 * 1024
+SESSION_IDLE = 180  # segundos sin actividad para cerrar la sesion
+FLUSH_MS = 0.05     # sellar chunk parcial tras 50 ms sin datos nuevos
+
+sessions = {}
+sessions_lock = threading.Lock()
+
+
+def crypt(sid, data, mode, seq, direction):
+    out = bytearray(len(data))
+    block = 0
+    off = 0
+    while off < len(data):
+        seed = sid + bytes([mode & 0xFF]) + struct.pack(">q", seq) + bytes([direction & 0xFF]) + struct.pack(">i", block)
+        ks = hashlib.sha256(seed).digest()
+        n = min(32, len(data) - off)
+        for i in range(n):
+            out[off + i] = data[off + i] ^ ks[i]
+        off += n
+        block += 1
+    return bytes(out)
+
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("eof")
+        buf += chunk
+    return bytes(buf)
+
+
+def send_response(conn, status, body=b""):
+    conn.sendall(bytes([status]) + struct.pack(">i", len(body)) + body)
+
+
+class Session:
+    def __init__(self, sid):
+        self.sid = sid
+        self.lock = threading.Lock()
+        self.last_seen = time.time()
+        self.ssh = socket.create_connection((SSH_HOST, SSH_PORT), timeout=10)
+        self.ssh.settimeout(None)
+        # subida (cliente -> SSH): reordenar por seq
+        self.next_up = 0
+        self.up_pending = {}
+        # bajada (SSH -> cliente): chunks producidos en orden de seq.
+        # El cliente nunca re-pide un seq respondido: cada seq se produce
+        # una sola vez (con datos o vacio) y el flujo se reconstruye en orden.
+        self.cond = threading.Condition()
+        self.chunk_size = None
+        self.chunks = {}
+        self.next_produce = 0
+        self.buffer = bytearray()
+        self.last_data = 0.0
+        self.ssh_closed = False
+        t = threading.Thread(target=self._ssh_reader, daemon=True)
+        t.start()
+
+    def touch(self):
+        self.last_seen = time.time()
+
+    def _ssh_reader(self):
+        try:
+            while True:
+                data = self.ssh.recv(65536)
+                if not data:
+                    break
+                with self.cond:
+                    self.buffer += data
+                    self.last_data = time.time()
+                    self.cond.notify_all()
+        except OSError:
+            pass
+        with self.cond:
+            self.ssh_closed = True
+            self.cond.notify_all()
+
+    def _produce_locked(self, upto_seq, deadline):
+        # Produce chunks en orden hasta upto_seq (exclusivo).
+        while self.next_produce < upto_seq:
+            if self.chunk_size and len(self.buffer) >= self.chunk_size:
+                self.chunks[self.next_produce] = bytes(self.buffer[: self.chunk_size])
+                del self.buffer[: self.chunk_size]
+                self.next_produce += 1
+                continue
+            if self.buffer and (self.ssh_closed or (time.time() - self.last_data) >= FLUSH_MS):
+                self.chunks[self.next_produce] = bytes(self.buffer)
+                self.buffer = bytearray()
+                self.next_produce += 1
+                continue
+            if self.ssh_closed or time.time() >= deadline:
+                # Sin datos: producir vacios (el cliente los salta en orden)
+                while self.next_produce < upto_seq:
+                    self.chunks[self.next_produce] = b""
+                    self.next_produce += 1
+                break
+            self.cond.wait(timeout=0.02)
+
+    def handle_upload(self, seq, payload):
+        self.touch()
+        if seq == 0 and len(payload) == 0:
+            return  # registro de sesion
+        data = crypt(self.sid, payload, 1, seq, 0)
+        with self.lock:
+            if seq < self.next_up:
+                return  # duplicado ya escrito
+            self.up_pending[seq] = data
+            while self.next_up in self.up_pending:
+                chunk = self.up_pending.pop(self.next_up)
+                self.next_up += 1
+                try:
+                    self.ssh.sendall(chunk)
+                except OSError:
+                    self.ssh_closed = True
+                    break
+
+    def handle_batch(self, claim, payload):
+        self.touch()
+        plain = crypt(self.sid, payload, 3, claim, 0)
+        if len(plain) < 6:
+            return None
+        chunk_size = struct.unpack(">i", plain[0:4])[0]
+        count = struct.unpack(">H", plain[4:6])[0]
+        if chunk_size <= 0 or chunk_size > 1048576 or count <= 0 or count > 64:
+            return None
+        bodies = []
+        with self.cond:
+            if self.chunk_size is None:
+                self.chunk_size = chunk_size
+            self._produce_locked(claim + count, time.time() + 10)
+            for i in range(count):
+                seq = claim + i
+                chunk = self.chunks.get(seq, b"")
+                if chunk:
+                    bodies.append(struct.pack(">i", len(chunk)) + crypt(self.sid, chunk, 3, seq, 1))
+                else:
+                    bodies.append(struct.pack(">i", 0))
+        return bodies
+
+    def handle_ack(self, seq):
+        self.touch()
+        with self.cond:
+            for s in [s for s in self.chunks if s < seq]:
+                del self.chunks[s]
+
+    def close(self):
+        try:
+            self.ssh.close()
+        except OSError:
+            pass
+
+
+def get_session(sid, create=False):
+    with sessions_lock:
+        s = sessions.get(sid)
+        if s is None and create:
+            s = Session(sid)
+            sessions[sid] = s
+            print(f"[BHTTP] sesion nueva sid={sid.hex()[:8]} -> SSH {SSH_HOST}:{SSH_PORT}", flush=True)
+        return s
+
+
+def handle_probe(conn, sid, payload):
+    plain = crypt(sid, payload, 0, 0, 0)
+    if len(plain) < 10 or plain[0:4] != b"BHP1":
+        send_response(conn, 1)
+        return
+    probe_mode = plain[5]
+    param = struct.unpack(">i", plain[6:10])[0]
+    resp = bytearray()
+    resp += b"BHP1"
+    resp.append(1)
+    resp.append(probe_mode)
+    resp += struct.pack(">i", param)
+    if probe_mode == 2:
+        target = max(10, param)
+        i = 10
+        while len(resp) < target:
+            resp.append((i * 31) & 0xFF)
+            i += 1
+    send_response(conn, 0, crypt(sid, bytes(resp), 0, 0, 1))
+
+
+def handle_conn(conn):
+    try:
+        header = recv_exact(conn, 1 + 16 + 8 + 4)
+        mode = header[0]
+        sid = header[1:17]
+        seq = struct.unpack(">q", header[17:25])[0]
+        length = struct.unpack(">i", header[25:29])[0]
+        if length < 0 or length > MAX_PAYLOAD:
+            return
+        payload = recv_exact(conn, length) if length else b""
+
+        if mode == 0:
+            handle_probe(conn, sid, payload)
+        elif mode == 1:
+            session = get_session(sid, create=True)
+            session.handle_upload(seq, payload)
+            send_response(conn, 0)
+        elif mode == 3:
+            session = get_session(sid)
+            if session is None:
+                send_response(conn, 1)
+                return
+            bodies = session.handle_batch(seq, payload)
+            if bodies is None:
+                send_response(conn, 1)
+                return
+            for body in bodies:
+                send_response(conn, 2, body)
+        elif mode == 4:
+            session = get_session(sid)
+            if session is not None:
+                session.handle_ack(seq)
+            send_response(conn, 0)
+        else:
+            send_response(conn, 1)
+    except (ConnectionError, OSError, struct.error):
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def janitor():
+    while True:
+        time.sleep(15)
+        now = time.time()
+        with sessions_lock:
+            dead = [sid for sid, s in sessions.items() if now - s.last_seen > SESSION_IDLE or (s.ssh_closed and not s.chunks)]
+            for sid in dead:
+                sessions.pop(sid).close()
+                print(f"[BHTTP] sesion cerrada sid={sid.hex()[:8]}", flush=True)
+
+
+def main():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", LISTEN_PORT))
+    srv.listen(128)
+    print(f"[BHTTP] escuchando en 0.0.0.0:{LISTEN_PORT} -> SSH {SSH_HOST}:{SSH_PORT}", flush=True)
+    threading.Thread(target=janitor, daemon=True).start()
+    while True:
+        conn, _ = srv.accept()
+        conn.settimeout(20)
+        threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod 755 "$BASE_DIR/bhttp_server.py"
+}
+
+# ---------- SSH / túneles ----------
+# Usuarios SSH del sistema (/bin/false) con vencimiento y límite
+# de conexiones; servicios: OpenSSH, Dropbear, Stunnel, SSLH,
+# WebSocket, UDPGW, SlowDNS (dnstt) y BHTTP.
+
+ssh_init_data() {
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys
+f = sys.argv[1]
+data = json.load(open(f))
+ssh = data.setdefault("ssh", {})
+ssh.setdefault("users", [])
+svc = ssh.setdefault("services", {})
+for nombre, defecto in [("openssh", {"port": 22, "enabled": True}),
+                        ("dropbear", {"port": 2222, "enabled": False}),
+                        ("stunnel", {"port": 443, "enabled": False}),
+                        ("sslh", {"port": 8443, "enabled": False}),
+                        ("ws", {"port": 8080, "enabled": False}),
+                        ("udpgw", {"port": 7300, "enabled": False}),
+                        ("slowdns", {"domain": "", "port": 5300, "enabled": False, "pubkey": ""}),
+                        ("bhttp", {"port": 8082, "enabled": False})]:
+    svc.setdefault(nombre, defecto)
+json.dump(data, open(f, "w"), indent=2)
+PY
+}
+
+ssh_svc_get() {  # nombre campo
+    python3 -c "import json,sys;d=json.load(open('$DATA_FILE'));print(d['ssh']['services']['$1']['$2'])"
+}
+
+ssh_svc_set() {  # nombre campo valor
+    python3 - "$DATA_FILE" "$1" "$2" "$3" <<'PY'
+import json, sys
+f, nombre, campo, valor = sys.argv[1:5]
+data = json.load(open(f))
+if valor in ("True", "False"):
+    valor = valor == "True"
+elif valor.isdigit():
+    valor = int(valor)
+data["ssh"]["services"][nombre][campo] = valor
+json.dump(data, open(f, "w"), indent=2)
+PY
+}
+
+ssh_pick_user() {
+    python3 - "$DATA_FILE" >&2 <<'PY'
+import json, sys, time, math
+data = json.load(open(sys.argv[1])); now = time.time()
+users = data.get("ssh", {}).get("users", [])
+if not users:
+    print("  (sin usuarios SSH todavía)")
+for i, u in enumerate(users, 1):
+    exp = u.get("expiry", 0)
+    dias = "sin vencimiento" if not exp else ("VENCIDO" if exp <= now else f"{int(math.ceil((exp-now)/86400))} días")
+    estado = "activo" if u.get("enable", True) else "bloqueado"
+    print(f"  {i}) {u['name']}  {dias}  conexiones máx {u.get('maxConn', 1)}  {estado}")
+PY
+    read -rp "Número de usuario: " n
+    local count; count="$(python3 -c "import json;print(len(json.load(open('$DATA_FILE'))['ssh']['users']))")"
+    if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > count )); then
+        err "Número inválido."; return 1
+    fi
+    echo $((n - 1))
+}
+
+ssh_sys_create() {  # nombre contraseña
+    if id "$1" >/dev/null 2>&1; then return 1; fi
+    useradd -m -s /bin/false "$1" 2>/dev/null || return 1
+    echo "$1:$2" | chpasswd 2>/dev/null || return 1
+    return 0
+}
+
+ssh_create_user() {
+    read -rp "Nombre de usuario SSH: " name
+    [[ "$name" =~ ^[a-z_][a-z0-9_-]*$ ]] || { err "Nombre no válido (minúsculas, números, - y _)."; return; }
+    if python3 -c "import json,sys;d=json.load(open('$DATA_FILE'));sys.exit(0 if any(u['name']=='$name' for u in d['ssh']['users']) else 1)"; then
+        err "Ese usuario ya existe."; return
+    fi
+    echo "Contraseña: 1) Generar   2) Escribir una"
+    read -rp "Elige [1]: " opt; opt="${opt:-1}"
+    local pass
+    if [[ "$opt" == "2" ]]; then
+        read -rp "Contraseña: " pass
+    else
+        pass="$(python3 -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(10)))")"
+    fi
+    read -rp "Días de vigencia (0 = sin vencimiento) [30]: " days; days="${days:-30}"
+    read -rp "Conexiones simultáneas máximas [1]: " maxc; maxc="${maxc:-1}"
+    if ! ssh_sys_create "$name" "$pass"; then
+        err "No se pudo crear el usuario del sistema."; return
+    fi
+    local expiry; expiry="$(days_to_expiry "$days")"
+    python3 - "$DATA_FILE" "$name" "$expiry" "$maxc" <<'PY'
+import json, sys
+f, name, expiry, maxc = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+data = json.load(open(f))
+data["ssh"]["users"].append({"name": name, "expiry": expiry, "enable": True, "maxConn": maxc})
+json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "Usuario SSH creado: $name"
+    echo -e "  Contraseña: ${GREEN}$pass${PLAIN}"
+    echo "  Servidor: $(server_address)  Puerto SSH: $(ssh_svc_get openssh port)"
+    echo "  UDPGW: $(server_address):$(ssh_svc_get udpgw port)"
+}
+
+ssh_list_users() {
+    ssh_pick_user >/dev/null || true
+}
+
+ssh_renew_user() {
+    local idx; idx="$(ssh_pick_user)" || return
+    read -rp "Días a sumar [30]: " days; days="${days:-30}"
+    python3 - "$DATA_FILE" "$idx" "$days" <<'PY'
+import json, sys, time
+f, idx, days = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+data = json.load(open(f)); u = data["ssh"]["users"][idx]
+base = max(u.get("expiry", 0), int(time.time()))
+u["expiry"] = base + days * 86400
+u["enable"] = True
+json.dump(data, open(f, "w"), indent=2)
+print(u["name"])
+PY
+    local name; name="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['users'][$idx]['name'])")"
+    usermod -U "$name" 2>/dev/null || true
+    ok "$name renovado +$days días y desbloqueado."
+}
+
+ssh_change_pass() {
+    local idx; idx="$(ssh_pick_user)" || return
+    local name; name="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['users'][$idx]['name'])")"
+    echo "Contraseña: 1) Generar   2) Escribir una"
+    read -rp "Elige [1]: " opt; opt="${opt:-1}"
+    local pass
+    if [[ "$opt" == "2" ]]; then
+        read -rp "Nueva contraseña: " pass
+    else
+        pass="$(python3 -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(10)))")"
+    fi
+    echo "$name:$pass" | chpasswd 2>/dev/null || { err "No se pudo cambiar."; return; }
+    ok "Contraseña de $name cambiada: $pass"
+}
+
+ssh_toggle_user() {
+    local idx; idx="$(ssh_pick_user)" || return
+    local name; name="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['users'][$idx]['name'])")"
+    local nuevo
+    nuevo="$(python3 - "$DATA_FILE" "$idx" <<'PY'
+import json, sys
+f, idx = sys.argv[1], int(sys.argv[2])
+data = json.load(open(f)); u = data["ssh"]["users"][idx]
+u["enable"] = not u.get("enable", True)
+json.dump(data, open(f, "w"), indent=2)
+print("activo" if u["enable"] else "bloqueado")
+PY
+)"
+    if [[ "$nuevo" == "activo" ]]; then
+        usermod -U "$name" 2>/dev/null || true
+    else
+        usermod -L "$name" 2>/dev/null || true
+        pkill -u "$name" 2>/dev/null || true
+    fi
+    ok "$name: $nuevo."
+}
+
+ssh_delete_user() {
+    local idx; idx="$(ssh_pick_user)" || return
+    local name; name="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['users'][$idx]['name'])")"
+    read -rp "¿Borrar el usuario SSH $name? (s/n): " c
+    [[ "$c" == "s" ]] || return
+    pkill -u "$name" 2>/dev/null || true
+    userdel -r "$name" 2>/dev/null || userdel "$name" 2>/dev/null || true
+    python3 - "$DATA_FILE" "$idx" <<'PY'
+import json, sys
+f, idx = sys.argv[1], int(sys.argv[2])
+data = json.load(open(f)); del data["ssh"]["users"][idx]
+json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "$name borrado."
+}
+
+ssh_connected() {
+    echo "Sesiones SSH activas:"
+    who 2>/dev/null | grep -v "root" || true
+    echo
+    echo "Procesos por usuario (sshd/dropbear):"
+    ps -eo user,comm 2>/dev/null | grep -E "sshd|dropbear" | grep -v "root" | sort | uniq -c || true
+}
+
+# Bloquea vencidos y corta conexiones que pasan el límite.
+ssh_expire_check() {
+    ssh_init_data
+    python3 - "$DATA_FILE" <<'PY' | while read -r accion nombre; do
+import json, sys, time
+data = json.load(open(sys.argv[1])); now = time.time()
+for u in data.get("ssh", {}).get("users", []):
+    exp = u.get("expiry", 0)
+    if exp and exp <= now and u.get("enable", True):
+        print(f"bloquear {u['name']}")
+PY
+        usermod -L "$nombre" 2>/dev/null || true
+        pkill -u "$nombre" 2>/dev/null || true
+    done
+    python3 - "$DATA_FILE" <<'PY' | while read -r nombre maxc; do
+import json, sys
+data = json.load(open(sys.argv[1]))
+for u in data.get("ssh", {}).get("users", []):
+    if u.get("enable", True):
+        print(u["name"], u.get("maxConn", 1))
+PY
+        local sesiones
+        sesiones="$(pgrep -u "$nombre" -c 2>/dev/null || echo 0)"
+        if (( sesiones > maxc )); then
+            pkill -u "$nombre" 2>/dev/null || true
+        fi
+    done
+}
+
+# ---------- servicios SSH ----------
+ssh_apt() {
+    if ! dpkg -s "$1" >/dev/null 2>&1; then
+        info "Instalando $1..."
+        DEBIAN_FRONTEND=noninteractive apt-get install -y "$1" >/dev/null 2>&1
+    fi
+}
+
+ssh_fw_open() {  # puerto protocolo
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "$1/$2" >/dev/null 2>&1 || true
+    fi
+}
+
+setup_openssh() {
+    read -rp "Puerto OpenSSH [$(ssh_svc_get openssh port)]: " port; port="${port:-$(ssh_svc_get openssh port)}"
+    ssh_svc_set openssh port "$port"
+    mkdir -p /etc/ssh/sshd_config.d
+    cat > /etc/ssh/sshd_config.d/xraypro.conf <<EOF
+Port $port
+PasswordAuthentication yes
+PermitRootLogin prohibit-password
+MaxSessions 10
+ClientAliveInterval 60
+EOF
+    ssh_fw_open "$port" tcp
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+    ok "OpenSSH en puerto $port (contraseña activada)."
+}
+
+setup_dropbear() {
+    ssh_apt dropbear
+    read -rp "Puerto Dropbear [$(ssh_svc_get dropbear port)]: " port; port="${port:-$(ssh_svc_get dropbear port)}"
+    ssh_svc_set dropbear port "$port"; ssh_svc_set dropbear enabled True
+    cat > /etc/default/dropbear <<EOF
+NO_START=0
+DROPBEAR_PORT=$port
+DROPBEAR_EXTRA_ARGS="-w -g"
+DROPBEAR_BANNER=""
+EOF
+    ssh_fw_open "$port" tcp
+    systemctl enable dropbear >/dev/null 2>&1
+    systemctl restart dropbear 2>/dev/null || true
+    ok "Dropbear en puerto $port."
+}
+
+setup_stunnel() {
+    ssh_apt stunnel4
+    read -rp "Puerto Stunnel SSL [$(ssh_svc_get stunnel port)]: " port; port="${port:-$(ssh_svc_get stunnel port)}"
+    ssh_svc_set stunnel port "$port"; ssh_svc_set stunnel enabled True
+    mkdir -p /etc/stunnel
+    if [[ ! -f /etc/stunnel/xraypro.pem ]]; then
+        openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/xp_key.pem \
+            -out /tmp/xp_cert.pem -days 3650 -subj "/CN=$(server_address)" >/dev/null 2>&1
+        cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
+        rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
+    fi
+    cat > /etc/stunnel/xraypro.conf <<EOF
+cert = /etc/stunnel/xraypro.pem
+client = no
+[ssh-ssl]
+accept = $port
+connect = 127.0.0.1:$(ssh_svc_get openssh port)
+EOF
+    ssh_fw_open "$port" tcp
+    systemctl enable stunnel4 >/dev/null 2>&1
+    systemctl restart stunnel4 2>/dev/null || true
+    ok "Stunnel SSL en puerto $port -> SSH."
+}
+
+setup_sslh() {
+    ssh_apt sslh
+    read -rp "Puerto SSLH (multiplexor) [$(ssh_svc_get sslh port)]: " port; port="${port:-$(ssh_svc_get sslh port)}"
+    ssh_svc_set sslh port "$port"; ssh_svc_set sslh enabled True
+    cat > /etc/sslh.cfg <<EOF
+verbose: 0;
+foreground: true;
+inetd: false;
+numeric: true;
+transparent: false;
+timeout: 2;
+user: "root";
+pidfile: "/var/run/sslh.pid";
+listen:
+(
+    { host: "0.0.0.0"; port: "$port"; }
+);
+protocols:
+(
+    { name: "ssh"; service: "ssh"; host: "127.0.0.1"; port: "$(ssh_svc_get openssh port)"; },
+    { name: "ssl"; service: "ssl"; host: "127.0.0.1"; port: "$(ssh_svc_get stunnel port)"; },
+    { name: "http"; service: "http"; host: "127.0.0.1"; port: "$(ssh_svc_get ws port)"; }
+);
+EOF
+    ssh_fw_open "$port" tcp
+    systemctl enable sslh >/dev/null 2>&1
+    systemctl restart sslh 2>/dev/null || true
+    ok "SSLH en puerto $port (SSH+SSL+HTTP en uno)."
+}
+
+setup_ws() {
+    read -rp "Puerto WebSocket [$(ssh_svc_get ws port)]: " port; port="${port:-$(ssh_svc_get ws port)}"
+    ssh_svc_set ws port "$port"; ssh_svc_set ws enabled True
+    write_ws_proxy
+    cat > /etc/systemd/system/xraypro-ws.service <<EOF
+[Unit]
+Description=XRAYPRO WebSocket -> SSH
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/ws_proxy.py $port 127.0.0.1 $(ssh_svc_get openssh port)
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-ws >/dev/null 2>&1
+    systemctl restart xraypro-ws 2>/dev/null || true
+    ssh_fw_open "$port" tcp
+    ok "WebSocket en puerto $port -> SSH."
+}
+
+setup_udpgw() {
+    read -rp "Puerto UDPGW [$(ssh_svc_get udpgw port)]: " port; port="${port:-$(ssh_svc_get udpgw port)}"
+    ssh_svc_set udpgw port "$port"; ssh_svc_set udpgw enabled True
+    if ! command -v badvpn-udpgw >/dev/null 2>&1; then
+        ssh_apt badvpn
+    fi
+    if ! command -v badvpn-udpgw >/dev/null 2>&1; then
+        info "Compilando badvpn-udpgw..."
+        ssh_apt build-essential; ssh_apt cmake; ssh_apt git
+        local tmpd; tmpd="$(mktemp -d)"
+        git clone -q https://github.com/ambrop72/badvpn "$tmpd/badvpn" 2>/dev/null
+        (cd "$tmpd/badvpn" && cmake -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 . >/dev/null 2>&1 && make >/dev/null 2>&1 && cp udpgw/badvpn-udpgw /usr/local/bin/ 2>/dev/null)
+        rm -rf "$tmpd"
+    fi
+    cat > /etc/systemd/system/xraypro-udpgw.service <<EOF
+[Unit]
+Description=XRAYPRO UDPGW
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 127.0.0.1:$port --max-clients 500
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-udpgw >/dev/null 2>&1
+    systemctl restart xraypro-udpgw 2>/dev/null || true
+    ok "UDPGW en 127.0.0.1:$port (para usar por el túnel SSH)."
+}
+
+setup_slowdns() {
+    echo "SlowDNS necesita un dominio NS delegado a esta IP"
+    echo "(registro NS ns.tudominio.com -> $(server_address))."
+    read -rp "Dominio NS (ej. ns.tudominio.com): " dominio
+    [[ -z "$dominio" ]] && { err "Sin dominio no se puede."; return; }
+    ssh_svc_set slowdns domain "$dominio"; ssh_svc_set slowdns enabled True
+    if [[ ! -x /usr/local/bin/dnstt-server ]]; then
+        info "Descargando dnstt..."
+        local arch; arch="$(uname -m)"
+        local asset="dnstt-server-linux-amd64"
+        [[ "$arch" == "aarch64" ]] && asset="dnstt-server-linux-arm64"
+        curl -Ls -o /usr/local/bin/dnstt-server "https://www.bamsoftware.com/software/dnstt/$asset" 2>/dev/null || true
+        chmod +x /usr/local/bin/dnstt-server 2>/dev/null || true
+    fi
+    mkdir -p "$BASE_DIR/slowdns"
+    if [[ ! -f "$BASE_DIR/slowdns/server.key" ]]; then
+        (cd "$BASE_DIR/slowdns" && /usr/local/bin/dnstt-server -gen-key -privkey-file server.key -pubkey-file server.pub 2>/dev/null)
+    fi
+    local pub; pub="$(cat "$BASE_DIR/slowdns/server.pub" 2>/dev/null)"
+    ssh_svc_set slowdns pubkey "$pub"
+    cat > /etc/systemd/system/xraypro-slowdns.service <<EOF
+[Unit]
+Description=XRAYPRO SlowDNS (dnstt)
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/local/bin/dnstt-server -udp :$(ssh_svc_get slowdns port) -privkey-file $BASE_DIR/slowdns/server.key $dominio 127.0.0.1:$(ssh_svc_get openssh port)
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-slowdns >/dev/null 2>&1
+    systemctl restart xraypro-slowdns 2>/dev/null || true
+    ssh_fw_open "$(ssh_svc_get slowdns port)" udp
+    ok "SlowDNS activo: $dominio"
+    echo -e "  Llave pública (para la app): ${GREEN}$pub${PLAIN}"
+    echo "  Recuerda redirigir el puerto 53 UDP a $(ssh_svc_get slowdns port) si tu DNS lo exige."
+}
+
+setup_bhttp() {
+    read -rp "Puerto BHTTP [$(ssh_svc_get bhttp port)]: " port; port="${port:-$(ssh_svc_get bhttp port)}"
+    ssh_svc_set bhttp port "$port"; ssh_svc_set bhttp enabled True
+    write_bhttp_server
+    cat > /etc/systemd/system/xraypro-bhttp.service <<EOF
+[Unit]
+Description=XRAYPRO BHTTP -> SSH
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/bhttp_server.py $port 127.0.0.1 $(ssh_svc_get openssh port)
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-bhttp >/dev/null 2>&1
+    systemctl restart xraypro-bhttp 2>/dev/null || true
+    ssh_fw_open "$port" tcp
+    ok "BHTTP en puerto $port -> SSH."
+}
+
+ssh_status() {
+    echo "Servicios SSH / túneles:"
+    for svc in openssh dropbear stunnel sslh ws udpgw slowdns bhttp; do
+        local port; port="$(ssh_svc_get "$svc" port)"
+        local en; en="$(ssh_svc_get "$svc" enabled)"
+        local estado="apagado"
+        case "$svc" in
+            openssh) systemctl is-active --quiet ssh 2>/dev/null && estado="activo" ;;
+            dropbear) systemctl is-active --quiet dropbear 2>/dev/null && estado="activo" ;;
+            stunnel) systemctl is-active --quiet stunnel4 2>/dev/null && estado="activo" ;;
+            sslh) systemctl is-active --quiet sslh 2>/dev/null && estado="activo" ;;
+            ws) systemctl is-active --quiet xraypro-ws 2>/dev/null && estado="activo" ;;
+            udpgw) systemctl is-active --quiet xraypro-udpgw 2>/dev/null && estado="activo" ;;
+            slowdns) systemctl is-active --quiet xraypro-slowdns 2>/dev/null && estado="activo" ;;
+            bhttp) systemctl is-active --quiet xraypro-bhttp 2>/dev/null && estado="activo" ;;
+        esac
+        echo "  $svc: puerto $port  ($estado)"
+    done
+    local n; n="$(python3 -c "import json;print(len(json.load(open('$DATA_FILE'))['ssh']['users']))")"
+    echo "Usuarios SSH: $n"
+}
+
+ssh_services_menu() {
+    while true; do
+        echo
+        echo "Servicios SSH / túneles:"
+        echo "  1) OpenSSH (puerto)"
+        echo "  2) Dropbear"
+        echo "  3) Stunnel (SSL)"
+        echo "  4) SSLH (multiplexor)"
+        echo "  5) WebSocket"
+        echo "  6) UDPGW"
+        echo "  7) SlowDNS"
+        echo "  8) BHTTP"
+        echo "  9) Estado de servicios"
+        echo "  0) Volver"
+        read -rp "Elige: " op
+        case "$op" in
+            1) setup_openssh ;; 2) setup_dropbear ;; 3) setup_stunnel ;;
+            4) setup_sslh ;; 5) setup_ws ;; 6) setup_udpgw ;;
+            7) setup_slowdns ;; 8) setup_bhttp ;; 9) ssh_status ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+ssh_menu() {
+    ssh_init_data
+    while true; do
+        echo
+        echo "===== SSH / TÚNELES ====="
+        echo "  1) Crear usuario SSH"
+        echo "  2) Listar usuarios SSH"
+        echo "  3) Renovar usuario SSH"
+        echo "  4) Cambiar contraseña"
+        echo "  5) Bloquear / desbloquear"
+        echo "  6) Borrar usuario SSH"
+        echo "  7) Ver conectados"
+        echo "  8) Servicios (OpenSSH, Dropbear, SSL, WS, UDPGW, SlowDNS, BHTTP)"
+        echo "  9) Estado SSH"
+        echo "  0) Volver al menú principal"
+        read -rp "Elige: " op
+        case "$op" in
+            1) ssh_create_user ;; 2) ssh_list_users ;; 3) ssh_renew_user ;;
+            4) ssh_change_pass ;; 5) ssh_toggle_user ;; 6) ssh_delete_user ;;
+            7) ssh_connected ;; 8) ssh_services_menu ;; 9) ssh_status ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
 # ---------- menú ----------
 # Diseño B: tarjetas por sección con recuadros de colores.
 render_menu() {
@@ -1683,6 +2741,7 @@ SECTIONS = [
                           "17) Respaldar datos", "18) Restaurar respaldo",
                           "19) Desinstalar XRAYPRO",
                           "20) Actualizar XRAYPRO (menú)", " 0) Salir"]),
+            (GREEN, "SSH / TÚNELES", ["21) Menú SSH (usuarios y protocolos)"]),
 ]
 for color, title, opts in SECTIONS:
     box_top(color, title)
@@ -1719,6 +2778,7 @@ menu() {
             18) restore_data; pause ;;
             19) uninstall_all ;;
             20) self_update ;;
+            21) ssh_menu ;;
             0) exit 0 ;;
             *) warn "Opción no válida."; sleep 1 ;;
         esac
