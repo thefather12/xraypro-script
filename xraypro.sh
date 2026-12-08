@@ -2657,7 +2657,7 @@ def top(color, title):
     print(f"{color}╭─{BOLD} {title} {OFF}{color}" + "─" * 46 + f"{OFF}")
 
 def line(color, text):
-    print(f"{color}│{OFF} {text}{OFF}")
+    print(f"{color}│{OFF} \033[1;37m{text}{OFF}")
 
 def bottom(color):
     print(f"{color}╰" + "─" * 53 + f"{OFF}")
@@ -2738,7 +2738,7 @@ ssh_menu() {
 
 # ---------- menú ----------
 # Diseño B: tarjetas por sección con recuadros de colores.
-render_menu() {
+render_main() {
     local xray_st check_st total_users ip
     xray_st="$(systemctl is-active xray 2>/dev/null)"
     check_st="$(systemctl is-active xraypro-check 2>/dev/null)"
@@ -2747,106 +2747,141 @@ render_menu() {
     python3 - "$ip" "$total_users" "$(py_get checkPort)" "$xray_st" "$check_st" <<'PY'
 import sys
 ip, users, port, xray_st, check_st = sys.argv[1:6]
-W = 52
 CYAN = "\033[0;36m"; YELLOW = "\033[0;33m"; GREEN = "\033[0;32m"
 MAGENTA = "\033[0;35m"; RED = "\033[0;31m"; BOLD = "\033[1m"; OFF = "\033[0m"
-GREY = "\033[0;37m"
+GREY = "\033[0;37m"; WHITE = "\033[1;37m"
 
-def box_top(color, title=""):
-    if title:
-        t = f" {title} "
-        print(f"{color}╭─{BOLD}{t}{OFF}{color}" + "─" * (W - len(t) - 2) + f"╮{OFF}")
-    else:
-        print(f"{color}╭" + "─" * W + f"╮{OFF}")
+def top(color, title):
+    print(f"{color}╭─{BOLD} {title} {OFF}{color}" + "─" * 46 + f"{OFF}")
 
-# Diseño B2: barra izquierda por sección, sin borde
-# derecho (la fuente de algunas apps SSH dibuja cada letra
-# con ancho ligeramente distinto y el borde derecho nunca
-# alinea perfecto; así el diseño se ve exacto siempre).
-def box_top(color, title=""):
-    if title:
-        print(f"{color}╭─{BOLD} {title} {OFF}{color}" + "─" * 46 + f"{OFF}")
-    else:
-        print(f"{color}" + "─" * 54 + f"{OFF}")
+def line(color, text):
+    print(f"{color}│{OFF} {WHITE}{text}{OFF}")
 
-def box_line(color, text="", center=False, bold=False, tcolor=""):
-    b = BOLD if bold else ""
-    if center:
-        left = max(0, (52 - len(text)) // 2)
-        print(" " * left + f"{b}{tcolor}{text}{OFF}")
-    else:
-        print(f"{color}│{OFF} {b}{tcolor}{text}{OFF}")
-
-def box_bottom(color):
+def bottom(color):
     print(f"{color}╰" + "─" * 53 + f"{OFF}")
 
-# Encabezado
-box_line(CYAN, "XRAYPRO", center=True, bold=True, tcolor=CYAN)
-box_line(CYAN, "Panel Xray por terminal", center=True, tcolor=GREY)
-box_line(CYAN, f"IP {ip} · Usuarios: {users} · Chequeo :{port}", center=True, tcolor=CYAN)
-box_top(CYAN)
-# Estado
+def center(text, color):
+    left = max(0, (54 - len(text)) // 2)
+    print(" " * left + f"{BOLD}{color}{text}{OFF}")
+
+print()
+center("X R A Y P R O", CYAN)
+center("Panel Xray + SSH por terminal", GREY)
+center(f"IP {ip} · Usuarios: {users} · Chequeo :{port}", CYAN)
+print("─" * 54)
 def st(s):
-    return f"{GREEN}● activo{OFF}" if s == "active" else f"{RED}● caído{OFF}"
-print(f"  Xray: {st(xray_st)}    Chequeo UUID: {st(check_st)}")
+    return f"{GREEN}● activo{OFF}" if s == "active" else f"{RED}○ caído{OFF}"
+print(f"  {WHITE}Xray:{OFF} {st(xray_st)}    {WHITE}Chequeo UUID:{OFF} {st(check_st)}")
 print()
-SECTIONS = [
-    (CYAN, "SERVICIO", ["1) Estado del servicio", "2) Reiniciar servicios",
-                         "3) Actualizar núcleo Xray"]),
-    (YELLOW, "INBOUNDS", ["4) Crear inbound (VMess/VLESS)", "5) Listar inbounds",
-                           "6) Borrar inbound"]),
-    (GREEN, "USUARIOS UUID", ["7) Crear usuario (UUID, días y GB)",
-                              "8) Listar usuarios (días y GB)",
-                              "9) Renovar usuario (sumar días)",
-                              "10) Cambiar GB de un usuario",
-                              "11) Activar / deshabilitar usuario",
-                              "12) Borrar usuario",
-                              "13) Ver enlace vmess:// / vless://"]),
-    (MAGENTA, "EXTRAS", ["14) Bot de Telegram", "15) Dominio del servidor",
-                          "16) Cambiar puerto de chequeo UUID",
-                          "17) Respaldar datos", "18) Restaurar respaldo",
-                          "19) Desinstalar XRAYPRO",
-                          "20) Actualizar XRAYPRO (menú)", " 0) Salir"]),
-            (GREEN, "SSH / TÚNELES", ["21) SSH y protocolos de conexión"]),
-]
-for color, title, opts in SECTIONS:
-    box_top(color, title)
-    for o in opts:
-        box_line(color, o)
-    box_bottom(color)
-print()
+top(CYAN, "MENÚ PRINCIPAL")
+line(CYAN, "1) ⚙  Servicio")
+line(CYAN, "2) 🔌 Inbounds")
+line(CYAN, "3) 👥 Usuarios UUID")
+line(CYAN, "4) 🔐 SSH y protocolos de conexión")
+line(CYAN, "5) ✨ Extras")
+bottom(CYAN)
+print(f"  {WHITE}0) Salir{OFF}")
 PY
+}
+
+render_submenu() {  # color titulo opcion1 opcion2...
+    local color="$1" titulo="$2"; shift 2
+    python3 - "$color" "$titulo" "$@" <<'PY'
+import sys
+color, titulo, opts = sys.argv[1], sys.argv[2], sys.argv[3:]
+COLORES = {"cyan": "\033[0;36m", "yellow": "\033[0;33m", "green": "\033[0;32m",
+           "magenta": "\033[0;35m", "red": "\033[0;31m"}
+C = COLORES.get(color, "\033[0;36m")
+BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"
+print()
+print(f"{C}╭─{BOLD} {titulo} {OFF}{C}" + "─" * 46 + f"{OFF}")
+for o in opts:
+    print(f"{C}│{OFF} {WHITE}{o}{OFF}")
+print(f"{C}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PY
+}
+
+submenu_servicio() {
+    while true; do
+        render_submenu cyan "SERVICIO" \
+            "1) Estado del servicio" \
+            "2) Reiniciar servicios" \
+            "3) Actualizar núcleo Xray"
+        read -rp "Elige: " op
+        case "$op" in
+            1) svc_status; pause ;; 2) systemctl restart xray xraypro-check; ok "Servicios reiniciados." ;; 3) update_xray; pause ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+submenu_inbounds() {
+    while true; do
+        render_submenu yellow "INBOUNDS" \
+            "1) Crear inbound" \
+            "2) Listar inbounds" \
+            "3) Borrar inbound"
+        read -rp "Elige: " op
+        case "$op" in
+            1) create_inbound; pause ;; 2) list_inbounds; pause ;; 3) delete_inbound; pause ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+submenu_usuarios() {
+    while true; do
+        render_submenu green "USUARIOS UUID" \
+            "1) Crear usuario (UUID, días y GB)" \
+            "2) Listar usuarios (días y GB)" \
+            "3) Renovar usuario (sumar días)" \
+            "4) Cambiar GB de un usuario" \
+            "5) Activar / deshabilitar usuario" \
+            "6) Borrar usuario" \
+            "7) Ver enlace de conexión"
+        read -rp "Elige: " op
+        case "$op" in
+            1) add_user; pause ;; 2) list_users; pause ;; 3) renew_user; pause ;;
+            4) change_gb; pause ;; 5) toggle_user; pause ;; 6) delete_user; pause ;;
+            7) show_link; pause ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+submenu_extras() {
+    while true; do
+        render_submenu magenta "EXTRAS" \
+            "1) Bot de Telegram" \
+            "2) Dominio del servidor" \
+            "3) Cambiar puerto de chequeo UUID" \
+            "4) Respaldar datos" \
+            "5) Restaurar respaldo" \
+            "6) Desinstalar XRAYPRO" \
+            "7) Actualizar XRAYPRO (menú)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) telegram_menu; pause ;; 2) set_domain; pause ;; 3) change_check_port; pause ;;
+            4) backup_data; pause ;; 5) restore_data; pause ;; 6) uninstall_all ;;
+            7) self_update ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
 }
 
 menu() {
     while true; do
-        clear
-        render_menu
-        read -rp "Elige una opción: " opt
-        case "$opt" in
-            1) svc_status; pause ;;
-            2) systemctl restart xray xraypro-check; ok "Servicios reiniciados."; pause ;;
-            3) update_xray; pause ;;
-            4) create_inbound; pause ;;
-            5) list_inbounds; pause ;;
-            6) delete_inbound; pause ;;
-            7) add_user; pause ;;
-            8) list_users; pause ;;
-            9) renew_user; pause ;;
-            10) change_gb; pause ;;
-            11) toggle_user; pause ;;
-            12) delete_user; pause ;;
-            13) show_link; pause ;;
-            14) telegram_menu; pause ;;
-            15) set_domain; pause ;;
-            16) change_check_port; pause ;;
-            17) backup_data; pause ;;
-            18) restore_data; pause ;;
-            19) uninstall_all ;;
-            20) self_update ;;
-            21) ssh_menu ;;
-            0) exit 0 ;;
-            *) warn "Opción no válida."; sleep 1 ;;
+        render_main
+        read -rp "Elige una opción: " choice
+        case "$choice" in
+            1) submenu_servicio ;;
+            2) submenu_inbounds ;;
+            3) submenu_usuarios ;;
+            4) ssh_menu ;;
+            5) submenu_extras ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
         esac
     done
 }
