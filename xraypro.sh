@@ -2227,6 +2227,11 @@ EOF
     ok "SSLH en puerto $primero (SSH+SSL+HTTP en uno)."
 }
 
+server_address() {
+    local d; d="$(py_get domain)"
+    if [[ -n "$d" && "$d" != "None" ]]; then echo "$d"; else curl -s -4 --max-time 3 https://api.ipify.org || echo "127.0.0.1"; fi
+}
+
 ssh_proto_unit() {
     case "$1" in
         openssh) echo "ssh" ;; dropbear) echo "dropbear" ;;
@@ -2251,6 +2256,91 @@ ssh_proto_setup() {
 }
 
 render_ssh_menu() {
+    local estados=""
+    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+        estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
+    done
+    python3 - "$DATA_FILE" "$estados" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+estados = dict(p.split(":") for p in sys.argv[2].split())
+svc = data.get("ssh", {}).get("services", {})
+CYAN = "\033[0;36m"; YELLOW = "\033[0;33m"; GREEN = "\033[0;32m"
+MAGENTA = "\033[0;35m"; RED = "\033[0;31m"; BOLD = "\033[1m"; OFF = "\033[0m"
+GREY = "\033[0;37m"
+
+def top(color, title):
+    print(f"{color}╭─{BOLD} {title} {OFF}{color}" + "─" * 46 + f"{OFF}")
+
+def line(color, text):
+    print(f"{color}│{OFF} \033[1;37m{text}{OFF}")
+
+def bottom(color):
+    print(f"{color}╰" + "─" * 53 + f"{OFF}")
+
+n_users = len(data.get("ssh", {}).get("users", []))
+print(f"  {BOLD}{CYAN}SSH / TÚNELES{OFF}   {GREY}Usuarios SSH: {n_users}{OFF}")
+print()
+top(GREEN, "USUARIOS SSH")
+for o in ["1) Crear usuario SSH", "2) Listar usuarios SSH",
+          "3) Renovar usuario SSH", "4) Cambiar contraseña",
+          "5) Bloquear / desbloquear", "6) Borrar usuario SSH",
+          "7) Ver conectados"]:
+    line(GREEN, o)
+bottom(GREEN)
+top(YELLOW, "PROTOCOLOS DE CONEXIÓN")
+nombres = [("openssh", "OpenSSH"), ("dropbear", "Dropbear"),
+           ("stunnel", "Stunnel (SSL)"), ("sslh", "SSLH multiplexor"),
+           ("ws", "WebSocket"), ("wss", "WebSocket+SSL"),
+           ("squid", "Squid proxy"), ("openvpn", "OpenVPN"),
+           ("udpgw", "UDPGW"), ("slowdns", "SlowDNS"), ("bhttp", "BHTTP"),
+           ("udpcustom", "UDP-Custom"), ("hysteria", "UDP-Hysteria")]
+for i, (clave, nombre) in enumerate(nombres, 11):
+    activo = estados.get(clave) == "active"
+    marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
+    puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
+    line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
+bottom(YELLOW)
+print("  0) Volver al menú principal")
+PY
+}
+
+ssh_proto_menu() {  # clave nombre
+    local clave="$1" nombre="$2" unit; unit="$(ssh_proto_unit "$clave")"
+    while true; do
+        local estado; estado="$(systemctl is-active "$unit" 2>/dev/null)"
+        python3 - "$nombre" "$estado" "$(ssh_ports_get "$clave")" "$clave" <<'PYEOF'
+import sys
+nombre, estado, puertos, clave = sys.argv[1:5]
+CYAN = "\033[0;36m"; GREEN = "\033[0;32m"; RED = "\033[0;31m"
+BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"; GREY = "\033[0;37m"
+marca = f"{GREEN}● activo{OFF}" if estado == "active" else f"{RED}○ apagado{OFF}"
+print()
+print(f"{CYAN}╭─{BOLD} {nombre} {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+print(f"{CYAN}│{OFF}  {WHITE}Estado:{OFF} {marca}   {WHITE}Puertos:{OFF} {GREY}{puertos}{OFF}")
+for o in ["1) Configurar / instalar", "2) Editar puertos", "3) Encender",
+          "4) Apagar", "5) Ver estado (systemctl)"]:
+    print(f"{CYAN}│{OFF}  {WHITE}{o}{OFF}")
+if clave == "openvpn":
+    print(f"{CYAN}│{OFF}  {WHITE}6) Generar cliente .ovpn{OFF}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PYEOF
+        read -rp "Elige: " op
+        case "$op" in
+            1) ssh_proto_setup "$clave" ;;
+            2) ssh_proto_setup "$clave" ;;
+            3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
+            4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
+            5) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
+            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente ;;
+            0) break ;;
+            *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+ssh_menu() {
     local estados=""
     for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
         estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
