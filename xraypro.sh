@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.1"
+XRAYPRO_VERSION="4.2"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2608,13 +2608,25 @@ setup_openssh() {
     local lista; lista="$(ssh_ask_ports openssh)"
     ssh_ports_set openssh "$lista"
     mkdir -p /etc/ssh/sshd_config.d
+    # Clientes SSH antiguos (trilead de Fenix/TURBO-VPN) solo negocian
+    # ssh-rsa (SHA1) y DH clasicos: OpenSSH 8.8+ los trae apagados.
+    [[ -f /etc/ssh/ssh_host_rsa_key ]] || ssh-keygen -t rsa -b 3072 -f /etc/ssh/ssh_host_rsa_key -N "" >/dev/null 2>&1 || true
     {
         for p in $(echo "$lista" | tr ',' ' '); do echo "Port $p"; done
         echo "PasswordAuthentication yes"
         echo "PermitRootLogin prohibit-password"
         echo "MaxSessions 10"
         echo "ClientAliveInterval 60"
+        echo "AllowTcpForwarding yes"
+        echo "HostKeyAlgorithms +ssh-rsa"
+        echo "PubkeyAcceptedAlgorithms +ssh-rsa"
+        echo "KexAlgorithms +diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1,diffie-hellman-group1-sha1"
+        echo "MACs +hmac-sha1,hmac-sha1-96"
+        echo "Ciphers +aes128-cbc,aes192-cbc,aes256-cbc,3des-cbc"
     } > /etc/ssh/sshd_config.d/xraypro.conf
+    if ! sshd -t 2>/dev/null; then
+        warn "La config SSH no pasó la prueba; revisa sshd -t."
+    fi
     for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
     systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
     ok "OpenSSH en puertos: $lista"
