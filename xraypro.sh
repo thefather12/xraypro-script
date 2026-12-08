@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.9"
+XRAYPRO_VERSION="4.0"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1123,6 +1123,7 @@ menu() {
             6) telegram_menu; pause ;;
             7) self_update ;;
             8) uninstall_all ;;
+            9) show_version; pause ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -1131,19 +1132,24 @@ menu() {
 
 # ---------- servicio ----------
 svc_status() {
-    echo "Xray:          $(systemctl is-active xray)"
-    echo "Chequeo UUID:  $(systemctl is-active xraypro-check) (puerto $(py_get checkPort))"
-    if [[ "$(systemctl is-active xraypro-check)" != "active" ]]; then
+    local est_xray est_check puerto ip
+    est_xray="$(systemctl is-active xray 2>/dev/null)"
+    est_check="$(systemctl is-active xraypro-check 2>/dev/null)"
+    puerto="$(py_get checkPort)"
+    ip="$(curl -s -4 --max-time 3 https://api.ipify.org || echo '?')"
+    render_card cyan "ESTADO DEL SERVICIO" \
+        "Xray:          $(marca_estado "$est_xray")" \
+        "Chequeo UUID:  $(marca_estado "$est_check")  (puerto $puerto)" \
+        "Versión Xray:  $("$XRAY_BIN" version 2>/dev/null | head -1)" \
+        "IP pública:    $ip" \
+        "Prueba chequeo: $(curl -s --max-time 3 "http://127.0.0.1:$puerto/?uuid=prueba")"
+    if [[ "$est_check" != "active" ]]; then
         local quien
-        quien="$(ss -ltnp 2>/dev/null | grep ":$(py_get checkPort) " | head -1)"
+        quien="$(ss -ltnp 2>/dev/null | grep ":$puerto " | head -1)"
         [[ -n "$quien" ]] && warn "El puerto de chequeo lo ocupa otro proceso: $quien"
         warn "Si es el panel viejo (x-ui), apágalo: systemctl stop x-ui && systemctl disable x-ui"
         warn "Luego: systemctl restart xraypro-check"
     fi
-    echo "Versión:       $("$XRAY_BIN" version 2>/dev/null | head -1)"
-    local ip; ip="$(curl -s -4 https://api.ipify.org || echo '?')"
-    echo "IP pública:    $ip"
-    echo "Prueba chequeo: $(curl -s "http://127.0.0.1:$(py_get checkPort)/?uuid=prueba")"
 }
 
 change_check_port() {
@@ -2079,10 +2085,15 @@ data = json.load(open(f))
 data["ssh"]["users"].append({"name": name, "expiry": expiry, "enable": True, "maxConn": maxc})
 json.dump(data, open(f, "w"), indent=2)
 PY
-    ok "Usuario SSH creado: $name"
-    echo -e "  Contraseña: ${GREEN}$pass${PLAIN}"
-    echo "  Servidor: $(server_address)  Puerto SSH: $(ssh_svc_get openssh port)"
-    echo "  UDPGW: $(server_address):$(ssh_svc_get udpgw port)"
+    render_card green "USUARIO SSH CREADO" \
+        "Usuario:     $name" \
+        "Contraseña:  $pass" \
+        "Vence:       ${expiry:-sin vencimiento}" \
+        "Conexiones:  $maxc" \
+        "Servidor:    $(server_address)" \
+        "Puerto SSH:  $(ssh_svc_get openssh port)" \
+        "Dropbear:    $(ssh_svc_get dropbear port)" \
+        "UDPGW:       $(server_address):$(ssh_svc_get udpgw port)"
 }
 
 # ---------- Listas como submenús (estilo VPS-SV) ----------
@@ -2916,6 +2927,19 @@ print("  0) Volver al menú principal")
 PY
 }
 
+ssh_proto_estado() {  # clave nombre unit
+    local clave="$1" nombre="$2" unit="$3"
+    local estado desde
+    estado="$(systemctl is-active "$unit" 2>/dev/null)"
+    desde="$(systemctl show "$unit" -p ActiveEnterTimestamp --value 2>/dev/null)"
+    render_card cyan "ESTADO: $nombre" \
+        "Estado:  $(marca_estado "$estado")" \
+        "Puertos: $(ssh_ports_get "$clave")" \
+        "Servicio: $unit" \
+        "Activo desde: ${desde:-—}"
+    systemctl status "$unit" --no-pager 2>/dev/null | head -8
+}
+
 ssh_proto_menu() {  # clave nombre
     local clave="$1" nombre="$2" unit; unit="$(ssh_proto_unit "$clave")"
     while true; do
@@ -2943,7 +2967,7 @@ PYEOF
             2) ssh_proto_setup "$clave" ;;
             3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
             4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
-            5) systemctl status "$unit" --no-pager 2>/dev/null | head -12 ;;
+            5) ssh_proto_estado "$clave" "$nombre" "$unit" ;;
             6) [[ "$clave" == "openvpn" ]] && openvpn_cliente ;;
             0) break ;;
             *) err "Opción no válida." ;;
@@ -2991,6 +3015,33 @@ sys_stats() {
     cpus="$(nproc 2>/dev/null || echo '?')"
     up="$(uptime -p 2>/dev/null | sed 's/up //')"
     echo "$ram_total $ram_uso $cpus $up"
+}
+
+# ---------- Tarjetas de resultados (diseño en todo el script) ----------
+
+render_card() {  # color titulo linea1 linea2...  (sin opción 0)
+    local color="$1" titulo="$2"; shift 2
+    python3 - "$color" "$titulo" "$@" <<'PYEOF'
+import sys
+color, titulo, lineas = sys.argv[1], sys.argv[2], sys.argv[3:]
+COLORES = {"cyan": "\033[0;36m", "yellow": "\033[0;33m", "green": "\033[0;32m",
+           "magenta": "\033[0;35m", "red": "\033[0;31m"}
+C = COLORES.get(color, "\033[0;36m")
+BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"
+print()
+print(f"{C}╭─{BOLD} {titulo} {OFF}{C}" + "─" * 46 + f"{OFF}")
+for l in lineas:
+    print(f"{C}│{OFF}  {WHITE}{l}{OFF}")
+print(f"{C}╰" + "─" * 53 + f"{OFF}")
+PYEOF
+}
+
+marca_estado() {  # active|otro -> texto con color
+    if [[ "$1" == "active" ]]; then
+        printf '\033[0;32m● activo\033[0m'
+    else
+        printf '\033[0;31m○ apagado\033[0m'
+    fi
 }
 
 render_submenu() {  # color titulo opcion1 opcion2...
@@ -3342,9 +3393,9 @@ submenu_herramientas() {
             "9) Reiniciar el VPS"
         read -rp "Elige: " op
         case "$op" in
-            1) ss -tulnp 2>/dev/null | head -40 ;;
+            1) tool_puertos ;;
             2) tool_speedtest ;;
-            3) sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; apt-get autoclean -y >/dev/null 2>&1; ok "Memoria limpia." ;;
+            3) sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; apt-get autoclean -y >/dev/null 2>&1; render_card magenta "MEMORIA" "RAM y caché limpiadas." "$(free -m | awk 'NR==2{printf "RAM en uso: %s MB de %s MB", $3, $2}')" ;;
             4) command -v htop >/dev/null || ssh_apt htop; htop ;;
             5) tool_fail2ban ;;
             6) tool_blockbt ;;
@@ -3357,9 +3408,53 @@ submenu_herramientas() {
     done
 }
 
+tool_puertos() {
+    python3 - <<'PY'
+import subprocess
+CYAN = "\033[0;36m"; BOLD = "\033[1m"; OFF = "\033[0m"; WHITE = "\033[1;37m"; GREY = "\033[0;37m"
+try:
+    out = subprocess.run(["ss", "-tulnp"], capture_output=True, text=True).stdout.splitlines()[1:]
+except Exception:
+    out = []
+print()
+print(f"{CYAN}╭─{BOLD} PUERTOS EN USO {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+print(f"{CYAN}│{OFF}  {WHITE}{'Proto':<7}{'Puerto':<9}Proceso{OFF}")
+print(f"{CYAN}│{OFF}  {GREY}" + "─" * 52 + f"{OFF}")
+vistos = set()
+for l in out:
+    p = l.split()
+    if len(p) < 5:
+        continue
+    proto = p[0]; local = p[4]
+    puerto = local.rsplit(":", 1)[-1]
+    proc = ""
+    if "users:" in l:
+        try:
+            proc = l.split('users:(("')[1].split('"')[0]
+        except Exception:
+            proc = ""
+    clave = (proto, puerto, proc)
+    if clave in vistos:
+        continue
+    vistos.add(clave)
+    print(f"{CYAN}│{OFF}  {WHITE}{proto:<7}{puerto:<9}{proc}{OFF}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
+PY
+}
+
 tool_speedtest() {
     if ! command -v speedtest-cli >/dev/null; then ssh_apt speedtest-cli; fi
-    speedtest-cli --simple 2>/dev/null || err "No se pudo medir."
+    local res
+    res="$(speedtest-cli --simple 2>/dev/null)" || { err "No se pudo medir."; return; }
+    local ping bajada subida
+    ping="$(echo "$res" | grep -i ping | cut -d' ' -f2-)"
+    bajada="$(echo "$res" | grep -i download | cut -d' ' -f2-)"
+    subida="$(echo "$res" | grep -i upload | cut -d' ' -f2-)"
+    render_card magenta "PRUEBA DE VELOCIDAD" \
+        "Ping:     $ping" \
+        "Bajada:   $bajada" \
+        "Subida:   $subida"
 }
 
 tool_fail2ban() {
@@ -3397,18 +3492,27 @@ tool_autorun() {
 monitor_protocolos() {
     while true; do
         clear
-        echo "╭─ MONITOR DE PROTOCOLOS ───────────────────────"
+        local lineas=()
         for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
-            local unit estado marca puertos
+            local unit estado puertos nombre
             unit="$(ssh_proto_unit "$svc")"
             estado="$(systemctl is-active "$unit" 2>/dev/null)"
-            [[ "$estado" == "active" ]] && marca="● activo" || marca="○ apagado"
             puertos="$(ssh_ports_get "$svc" 2>/dev/null)"
-            printf "│  %-12s :%-14s %s\n" "$svc" "$puertos" "$marca"
+            case "$svc" in
+                openssh) nombre="OpenSSH" ;; dropbear) nombre="Dropbear" ;;
+                stunnel) nombre="Stunnel" ;; sslh) nombre="SSLH" ;;
+                ws) nombre="WebSocket" ;; wss) nombre="WebSocket+SSL" ;;
+                squid) nombre="Squid" ;; openvpn) nombre="OpenVPN" ;;
+                udpgw) nombre="UDPGW" ;; slowdns) nombre="SlowDNS" ;;
+                bhttp) nombre="BHTTP" ;; udpcustom) nombre="UDP-Custom" ;;
+                hysteria) nombre="UDP-Hysteria" ;; *) nombre="$svc" ;;
+            esac
+            lineas+=("$(printf '%-14s :%-12s %s' "$nombre" "$puertos" "$(marca_estado "$estado")")")
         done
-        echo "│  xray         :inbounds       $(systemctl is-active xray 2>/dev/null)"
-        echo "│  chequeo      :$(py_get checkPort)           $(systemctl is-active xraypro-check 2>/dev/null)"
-        echo "╰───────────────────────────────────────────────"
+        lineas+=("$(printf '%-14s :%-12s %s' "Xray" "inbounds" "$(marca_estado "$(systemctl is-active xray 2>/dev/null)")")")
+        lineas+=("$(printf '%-14s :%-12s %s' "Chequeo" "$(py_get checkPort)" "$(marca_estado "$(systemctl is-active xraypro-check 2>/dev/null)")")")
+        lineas+=("$(printf '%-14s :%-12s %s' "CheckUser" "$(checkuser_cfg_get port)" "$(marca_estado "$(systemctl is-active xraypro-checkuser 2>/dev/null)")")")
+        render_card cyan "MONITOR DE PROTOCOLOS" "${lineas[@]}"
         echo "Enter para refrescar · 0 para volver"
         read -rp "" r
         [[ "$r" == "0" ]] && break
@@ -3756,29 +3860,55 @@ PY
 list_users() {
     python3 - "$DATA_FILE" <<'PY'
 import json, sys, time, math
+from datetime import date
 data = json.load(open(sys.argv[1])); now = time.time()
+CYAN = "[0;36m"; GREEN = "[0;32m"; RED = "[0;31m"
+BOLD = "[1m"; OFF = "[0m"; WHITE = "[1;37m"; GREY = "[0;37m"
+def dias_restantes(exp):
+    if not exp:
+        return None
+    if isinstance(exp, (int, float)):
+        return int(math.ceil((exp - now) / 86400))
+    try:
+        y, m, d = map(int, str(exp).split("-"))
+        return (date(y, m, d) - date.today()).days
+    except Exception:
+        return 0
+def fecha_txt(exp):
+    if not exp:
+        return "sin venc."
+    if isinstance(exp, (int, float)):
+        return date.fromtimestamp(exp).strftime("%d/%m/%Y")
+    try:
+        y, m, d = str(exp).split("-")
+        return f"{d}/{m}/{y}"
+    except Exception:
+        return str(exp)
+print()
+print(f"{CYAN}╭─{BOLD} USUARIOS XRAY {OFF}{CYAN}" + "─" * 46 + f"{OFF}")
+if not data["inbounds"]:
+    print(f"{CYAN}│{OFF}  {GREY}(sin inbounds todavía){OFF}")
 for ib in data["inbounds"]:
-    print(f"[{ib['tag']}] {ib['protocol'].upper()} :{ib['port']}")
+    print(f"{CYAN}│{OFF}  {WHITE}[{ib['tag']}] {ib['protocol'].upper()} :{ib['port']}{OFF}")
     if not ib["clients"]:
-        print("   (sin usuarios)")
+        print(f"{CYAN}│{OFF}  {GREY}   (sin usuarios){OFF}")
     for c in ib["clients"]:
         exp = c.get("expiry", 0)
-        if not exp:
-            estado = "sin vencimiento"
-        elif exp <= now:
-            estado = "VENCIDO"
-        else:
-            estado = f"{int(math.ceil((exp-now)/86400))} días"
+        dr = dias_restantes(exp)
+        dias = "sin venc." if dr is None else (f"{dr} días" if dr > 0 else "VENCIDO")
         activo = "activo" if c.get("enable", True) else "deshabilitado"
+        if dr is not None and dr <= 0:
+            activo = "VENCIDO"
         quota = c.get("quotaGB", 0)
         usado = c.get("usedBytes", 0) / 1e9
-        if quota:
-            consumo = f"{usado:.2f}/{quota:g} GB"
-            if usado >= quota:
-                consumo += " AGOTADO"
-        else:
-            consumo = f"{usado:.2f} GB (ilimitado)"
-        print(f"   - {c['name']}  {c['uuid']}  {estado}  {consumo}  ({activo})")
+        consumo = f"{usado:.2f}/{quota:g} GB" if quota else f"{usado:.2f} GB"
+        if quota and usado >= quota:
+            consumo += " AGOTADO"
+            activo = "AGOTADO"
+        marca = f"{GREEN}{activo}{OFF}" if activo == "activo" else f"{RED}{activo}{OFF}"
+        print(f"{CYAN}│{OFF}  {WHITE}   {c['name']:<16}{fecha_txt(exp):<12}{dias:<11}{consumo:<15}{OFF}{marca}")
+print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
+print(f"  {WHITE}0) Volver{OFF}")
 PY
 }
 
@@ -4174,11 +4304,12 @@ PY
             3)
                 local p; p="$(checkuser_cfg_get port)"
                 if [[ -n "$p" ]]; then
-                    echo "CheckUser: http://$(server_address):$p/checkUser"
-                    echo "Onlines:   http://$(server_address):$p/online"
-                    echo "Conectados ahora:"
-                    curl -s --max-time 3 "http://127.0.0.1:$p/online" || echo "(sin respuesta)"
-                    echo
+                    render_card cyan "CHECKUSER SSH" \
+                        "CheckUser: http://$(server_address):$p/checkUser" \
+                        "Onlines:   http://$(server_address):$p/online" \
+                        "Modo:      $(checkuser_cfg_get mode)" \
+                        "Conectados ahora:" \
+                        "$(curl -s --max-time 3 "http://127.0.0.1:$p/online" || echo "(sin respuesta)")"
                 else
                     warn "CheckUser aún no está configurado."
                 fi
@@ -4191,18 +4322,22 @@ PY
 }
 
 show_version() {
-    echo "XRAYPRO instalado: versión $XRAYPRO_VERSION"
-    local remota
+    local remota estado
     remota="$(curl -s --max-time 5 "$REPO_RAW/xraypro.sh" | grep -m1 'XRAYPRO_VERSION=' | cut -d'"' -f2)"
     if [[ -n "$remota" ]]; then
-        echo "Versión disponible en el repositorio: $remota"
         if [[ "$remota" != "$XRAYPRO_VERSION" ]]; then
-            echo "Hay una versión nueva. Actualiza con la opción 7."
+            estado="Hay una versión nueva. Actualiza con la opción 7."
         else
-            echo "Estás en la versión más reciente."
+            estado="Estás en la versión más reciente."
         fi
+        render_card cyan "VERSIÓN DE XRAYPRO" \
+            "Instalada:    $XRAYPRO_VERSION" \
+            "Repositorio:  $remota" \
+            "$estado"
     else
-        echo "(No se pudo consultar el repositorio.)"
+        render_card cyan "VERSIÓN DE XRAYPRO" \
+            "Instalada:    $XRAYPRO_VERSION" \
+            "(No se pudo consultar el repositorio.)"
     fi
 }
 
