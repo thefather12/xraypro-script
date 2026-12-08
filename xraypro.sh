@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="3.4"
+XRAYPRO_VERSION="3.5"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -3144,6 +3144,766 @@ menu() {
             7) self_update ;; 8) uninstall_all ;; 9) show_version; pause ;;
             0) break ;;
             *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+add_user() {
+    local idx; idx="$(pick_inbound)" || return
+    [[ "$idx" =~ ^[0-9]+$ ]] || { err "Inbound no válido."; return; }
+    read -rp "Nombre del usuario: " name
+    [[ -z "$name" ]] && { err "El nombre no puede ir vacío."; return; }
+    local protocol
+    protocol="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['inbounds'][$idx]['protocol'])")"
+    local uuid
+    if [[ "$protocol" == "vmess" || "$protocol" == "vless" ]]; then
+        echo "UUID: 1) Generar uno nuevo   2) Pegar uno existente"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega el UUID: " uuid
+        else
+            uuid="$(gen_uuid)"
+        fi
+    elif [[ "$protocol" == "shadowsocks" ]]; then
+        echo "Contraseña Shadowsocks: 1) Generar   2) Pegar (base64 16/32 bytes)"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega la contraseña: " uuid
+        else
+            uuid="$(python3 -c "import base64,os;print(base64.b64encode(os.urandom(16)).decode())")"
+        fi
+    else
+        echo "Contraseña: 1) Generar   2) Pegar una"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega la contraseña: " uuid
+        else
+            uuid="$(gen_uuid)"
+        fi
+    fi
+    read -rp "Días de vigencia (0 = sin vencimiento) [30]: " days; days="${days:-30}"
+    read -rp "Cantidad de GB (0 = ilimitado) [0]: " gb; gb="${gb:-0}"
+    local expiry; expiry="$(days_to_expiry "$days")"
+    python3 - "$DATA_FILE" "$idx" "$name" "$uuid" "$expiry" "$gb" <<'PY'
+import json, sys
+f, idx, name, uuid, expiry, gb = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6])
+data = json.load(open(f))
+for ib in data["inbounds"]:
+    for c in ib["clients"]:
+        if c["uuid"].lower() == uuid.lower():
+            print("UUID_REPETIDO"); sys.exit(0)
+data["inbounds"][idx]["clients"].append(
+    {"name": name, "uuid": uuid, "expiry": expiry, "enable": True,
+     "quotaGB": gb, "usedBytes": 0})
+json.dump(data, open(f, "w"), indent=2)
+print("OK")
+PY
+    ok "Usuario creado: $name"
+    echo -e "  Credencial: ${GREEN}$uuid${PLAIN}"
+    if [[ "$days" != "0" ]]; then echo "  Vence en $days días."; else echo "  Sin vencimiento."; fi
+    if [[ "$gb" != "0" ]]; then echo "  Cuota: $gb GB."; else echo "  GB ilimitados."; fi
+    apply_config
+    print_user_link "$idx" "$uuid"
+}
+
+apply_config() {
+    gen_config
+    if ! "$XRAY_BIN" run -test -config "$XRAY_CONF" >/dev/null 2>&1; then
+        err "La configuración generada no pasó la prueba de Xray. No se aplicó."
+        "$XRAY_BIN" run -test -config "$XRAY_CONF" 2>&1 | tail -5
+        return 1
+    fi
+    systemctl restart xray
+    systemctl restart xraypro-check
+    open_ports
+    ok "Configuración aplicada y servicios reiniciados."
+}
+
+change_gb() {
+    local pos; pos="$(pick_user)"
+    [[ -z "$pos" ]] && { err "Usuario no encontrado."; return; }
+    read -rp "Nueva cantidad de GB (0 = ilimitado): " gb
+    read -rp "¿Reiniciar su consumo a 0? (s/n) [s]: " r; r="${r:-s}"
+    python3 - "$DATA_FILE" $pos "$gb" "$r" <<'PY'
+import json, sys
+f, i, j, gb, r = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
+data = json.load(open(f)); c = data["inbounds"][i]["clients"][j]
+c["quotaGB"] = gb
+if r == "s":
+    c["usedBytes"] = 0
+c["enable"] = True
+json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "GB actualizados."
+    apply_config
+}
+
+collect_usage() {
+    local stats
+    stats="$("$XRAY_BIN" api statsquery --server=127.0.0.1:10085 -reset 2>/dev/null)" || return 0
+    [[ -z "$stats" ]] && return 0
+    echo "$stats" > /tmp/xraypro_stats.json
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys
+f = sys.argv[1]
+try:
+    stats = json.load(open("/tmp/xraypro_stats.json"))
+except Exception:
+    sys.exit(0)
+data = json.load(open(f))
+usage = {}
+for s in stats.get("stat", []):
+    name = s.get("name", "")
+    parts = name.split(">>>")
+    if len(parts) == 4 and parts[0] == "user":
+        usage[parts[1]] = usage.get(parts[1], 0) + int(s.get("value", 0))
+for ib in data["inbounds"]:
+    for c in ib["clients"]:
+        if c["name"] in usage:
+            c["usedBytes"] = c.get("usedBytes", 0) + usage[c["name"]]
+json.dump(data, open(f, "w"), indent=2)
+PY
+}
+
+create_inbound() {
+    echo "Protocolo:"
+    echo "  1) VMess   2) VLESS   3) Trojan"
+    echo "  4) Shadowsocks   5) SOCKS   6) HTTP"
+    read -rp "Elige [1]: " proto; proto="${proto:-1}"
+    local protocol="vmess"
+    case "$proto" in
+        2) protocol="vless" ;; 3) protocol="trojan" ;;
+        4) protocol="shadowsocks" ;; 5) protocol="socks" ;;
+        6) protocol="http" ;; *) protocol="vmess" ;;
+    esac
+    local network="tcp" security="none" host="" path="/" xmode="packet-up" xpadding="default"
+    if [[ "$protocol" != "shadowsocks" && "$protocol" != "socks" && "$protocol" != "http" ]]; then
+        echo "Transporte:"
+        echo "  1) XHTTP   2) WebSocket   3) TCP"
+        echo "  4) gRPC    5) HTTPUpgrade   6) mKCP"
+        read -rp "Elige [1]: " net; net="${net:-1}"
+        case "$net" in
+            2) network="ws" ;; 3) network="tcp" ;; 4) network="grpc" ;;
+            5) network="httpupgrade" ;; 6) network="mkcp" ;; *) network="xhttp" ;;
+        esac
+        if [[ "$protocol" == "vless" || "$protocol" == "trojan" ]]; then
+            echo "Seguridad: 1) Ninguna   2) Reality   3) TLS"
+            read -rp "Elige [1]: " sec; sec="${sec:-1}"
+            case "$sec" in
+                2) security="reality" ;; 3) security="tls" ;; *) security="none" ;;
+            esac
+        elif [[ "$protocol" == "vmess" ]]; then
+            echo "Seguridad: 1) Ninguna   2) TLS"
+            read -rp "Elige [1]: " sec; sec="${sec:-1}"
+            [[ "$sec" == "2" ]] && security="tls"
+        fi
+        if [[ "$network" == "xhttp" ]]; then
+            echo "Mode XHTTP: 1) packet-up   2) auto   3) stream-up   4) stream-one"
+            read -rp "Elige [1]: " md; md="${md:-1}"
+            case "$md" in
+                2) xmode="auto" ;; 3) xmode="stream-up" ;; 4) xmode="stream-one" ;; *) xmode="packet-up" ;;
+            esac
+            echo "Padding XHTTP: 1) Por defecto   2) Sin padding   3) Personalizado"
+            read -rp "Elige [1]: " pd; pd="${pd:-1}"
+            case "$pd" in
+                2) xpadding="0" ;;
+                3) read -rp "Rango de padding (ej. 100-1000): " xpadding; xpadding="${xpadding:-default}" ;;
+                *) xpadding="default" ;;
+            esac
+        fi
+        if [[ "$network" == "grpc" ]]; then
+            read -rp "ServiceName gRPC [grpc]: " host; host="${host:-grpc}"
+        elif [[ "$network" != "tcp" && "$network" != "mkcp" ]]; then
+            read -rp "Host (ej. www.msftconnecttest.com): " host
+            read -rp "Ruta (path) [/]: " path; path="${path:-/}"
+        fi
+    fi
+    read -rp "Puerto [443]: " port; port="${port:-443}"
+    read -rp "Nombre del inbound [${protocol}-${port}]: " tag; tag="${tag:-${protocol}-${port}}"
+    local dest=""
+    if [[ "$security" == "reality" ]]; then
+        read -rp "Destino Reality [www.microsoft.com:443]: " dest; dest="${dest:-www.microsoft.com:443}"
+    fi
+    local result
+    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" "$xmode" "$xpadding" <<'PY'
+import json, sys, base64, os, subprocess
+f, tag, protocol, network, port, host, path, security, dest, xmode, xpadding = sys.argv[1:12]
+data = json.load(open(f))
+if any(ib["port"] == int(port) for ib in data["inbounds"]):
+    print("PUERTO_OCUPADO"); sys.exit(0)
+if any(ib["tag"] == tag for ib in data["inbounds"]):
+    print("NOMBRE_OCUPADO"); sys.exit(0)
+ib = {"tag": tag, "protocol": protocol, "network": network,
+      "port": int(port), "host": host, "path": path,
+      "mode": xmode, "padding": xpadding, "clients": [], "security": security}
+if protocol == "shadowsocks":
+    ib["method"] = "2022-blake3-aes-128-gcm"
+    ib["serverPassword"] = base64.b64encode(os.urandom(16)).decode()
+if security == "reality":
+    out = subprocess.run(["xray", "x25519"], capture_output=True, text=True).stdout
+    priv = pub = ""
+    for line in out.splitlines():
+        if "PrivateKey" in line or "Private key" in line:
+            priv = line.split(":", 1)[1].strip()
+        if "Password" in line or "PublicKey" in line or "Public key" in line:
+            pub = line.split(":", 1)[1].strip()
+    ib["realityPrivateKey"] = priv
+    ib["realityPublicKey"] = pub
+    ib["realityShortId"] = os.urandom(4).hex()
+    ib["realityDest"] = dest
+elif security == "tls":
+    os.makedirs("/etc/xraypro/certs", exist_ok=True)
+    cn = data.get("domain") or "xraypro"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", f"/etc/xraypro/certs/{tag}.key",
+                    "-out", f"/etc/xraypro/certs/{tag}.crt",
+                    "-days", "3650", "-subj", f"/CN={cn}"], capture_output=True)
+data["inbounds"].append(ib)
+json.dump(data, open(f, "w"), indent=2)
+print("OK")
+PY
+)"
+    case "$result" in
+        PUERTO_OCUPADO) err "Ese puerto ya está en uso."; return ;;
+        NOMBRE_OCUPADO) err "Ese nombre ya existe."; return ;;
+    esac
+    ok "Inbound creado: $tag ($protocol/$network :$port seguridad $security)"
+    apply_config
+}
+
+days_to_expiry() { python3 -c "import time,sys; d=int(sys.argv[1]); print(int(time.time())+d*86400 if d>0 else 0)" "$1"; }
+
+add_user() {
+    local idx; idx="$(pick_inbound)" || return
+    [[ "$idx" =~ ^[0-9]+$ ]] || { err "Inbound no válido."; return; }
+    read -rp "Nombre del usuario: " name
+    [[ -z "$name" ]] && { err "El nombre no puede ir vacío."; return; }
+    local protocol
+    protocol="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['inbounds'][$idx]['protocol'])")"
+    local uuid
+    if [[ "$protocol" == "vmess" || "$protocol" == "vless" ]]; then
+        echo "UUID: 1) Generar uno nuevo   2) Pegar uno existente"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega el UUID: " uuid
+        else
+            uuid="$(gen_uuid)"
+        fi
+    elif [[ "$protocol" == "shadowsocks" ]]; then
+        echo "Contraseña Shadowsocks: 1) Generar   2) Pegar (base64 16/32 bytes)"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega la contraseña: " uuid
+        else
+            uuid="$(python3 -c "import base64,os;print(base64.b64encode(os.urandom(16)).decode())")"
+        fi
+    else
+        echo "Contraseña: 1) Generar   2) Pegar una"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega la contraseña: " uuid
+        else
+            uuid="$(gen_uuid)"
+        fi
+    fi
+    read -rp "Días de vigencia (0 = sin vencimiento) [30]: " days; days="${days:-30}"
+    read -rp "Cantidad de GB (0 = ilimitado) [0]: " gb; gb="${gb:-0}"
+    local expiry; expiry="$(days_to_expiry "$days")"
+    python3 - "$DATA_FILE" "$idx" "$name" "$uuid" "$expiry" "$gb" <<'PY'
+import json, sys
+f, idx, name, uuid, expiry, gb = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6])
+data = json.load(open(f))
+for ib in data["inbounds"]:
+    for c in ib["clients"]:
+        if c["uuid"].lower() == uuid.lower():
+            print("UUID_REPETIDO"); sys.exit(0)
+data["inbounds"][idx]["clients"].append(
+    {"name": name, "uuid": uuid, "expiry": expiry, "enable": True,
+     "quotaGB": gb, "usedBytes": 0})
+json.dump(data, open(f, "w"), indent=2)
+print("OK")
+PY
+    ok "Usuario creado: $name"
+    echo -e "  Credencial: ${GREEN}$uuid${PLAIN}"
+    if [[ "$days" != "0" ]]; then echo "  Vence en $days días."; else echo "  Sin vencimiento."; fi
+    if [[ "$gb" != "0" ]]; then echo "  Cuota: $gb GB."; else echo "  GB ilimitados."; fi
+    apply_config
+    print_user_link "$idx" "$uuid"
+}
+
+delete_inbound() {
+    local idx; idx="$(pick_inbound)" || return
+    read -rp "¿Borrar ese inbound y sus usuarios? (s/n): " c
+    [[ "$c" == "s" ]] || return
+    python3 - "$DATA_FILE" "$idx" <<'PY'
+import json, sys
+f, idx = sys.argv[1], int(sys.argv[2])
+data = json.load(open(f)); del data["inbounds"][idx]
+json.dump(data, open(f, "w"), indent=2)
+PY
+    apply_config
+}
+
+delete_user() {
+    local pos; pos="$(pick_user)"
+    [[ -z "$pos" ]] && { err "Usuario no encontrado."; return; }
+    read -rp "¿Borrar ese usuario? (s/n): " c; [[ "$c" == "s" ]] || return
+    python3 - "$DATA_FILE" $pos <<'PY'
+import json, sys
+f, i, j = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+data = json.load(open(f)); del data["inbounds"][i]["clients"][j]
+json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "Usuario borrado."
+    apply_config
+}
+
+gen_config() {
+    python3 - "$DATA_FILE" "$XRAY_CONF" <<'PY'
+import json, sys, time
+data = json.load(open(sys.argv[1]))
+now = time.time()
+inbounds = []
+for ib in data.get("inbounds", []):
+    clients = []
+    for c in ib.get("clients", []):
+        if not c.get("enable", True):
+            continue
+        exp = c.get("expiry", 0)
+        if exp and exp <= now:
+            continue  # vencido: no entra a la config
+        quota = c.get("quotaGB", 0)
+        if quota and c.get("usedBytes", 0) >= quota * 1000000000:
+            continue  # cuota de GB agotada
+        if ib["protocol"] == "vmess":
+            clients.append({"id": c["uuid"], "alterId": 0, "email": c["name"]})
+        else:
+            clients.append({"id": c["uuid"], "email": c["name"]})
+    if ib["protocol"] == "vmess":
+        settings = {"clients": clients}
+    else:
+        settings = {"clients": clients, "decryption": "none"}
+    net = ib.get("network", "xhttp")
+    stream = {"network": net, "security": "none"}
+    if net == "xhttp":
+        stream["xhttpSettings"] = {
+            "host": ib.get("host", ""), "path": ib.get("path", "/"),
+            "mode": ib.get("mode", "packet-up"),
+            "extra": {"xmux": {"hKeepAlivePeriod": 15}},
+        }
+    elif net == "ws":
+        stream["wsSettings"] = {"host": ib.get("host", ""), "path": ib.get("path", "/")}
+    elif net == "tcp":
+        stream["tcpSettings"] = {"header": {"type": "none"}}
+    inbounds.append({
+        "tag": ib["tag"], "listen": "0.0.0.0", "port": ib["port"],
+        "protocol": ib["protocol"], "settings": settings,
+        "streamSettings": stream,
+        "sniffing": {"enabled": False, "destOverride": ["http", "tls"]},
+    })
+config = {
+    "log": {"loglevel": "warning"},
+    "stats": {},
+    "api": {"tag": "api", "services": ["StatsService"]},
+    "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
+               "system": {"statsInboundUplink": True, "statsInboundDownlink": True}},
+    "inbounds": inbounds + [{
+        "tag": "api", "listen": "127.0.0.1", "port": 10085,
+        "protocol": "dokodemo-door",
+        "settings": {"address": "127.0.0.1"},
+    }],
+    "outbounds": [
+        {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}},
+        {"tag": "block", "protocol": "blackhole", "settings": {}},
+    ],
+    "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
+        {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+    ]},
+}
+
+gen_uuid() { cat /proc/sys/kernel/random/uuid; }
+
+days_to_expiry() { python3 -c "import time,sys; d=int(sys.argv[1]); print(int(time.time())+d*86400 if d>0 else 0)" "$1"; }
+
+add_user() {
+    local idx; idx="$(pick_inbound)" || return
+    [[ "$idx" =~ ^[0-9]+$ ]] || { err "Inbound no válido."; return; }
+    read -rp "Nombre del usuario: " name
+    [[ -z "$name" ]] && { err "El nombre no puede ir vacío."; return; }
+    local protocol
+    protocol="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['inbounds'][$idx]['protocol'])")"
+    local uuid
+    if [[ "$protocol" == "vmess" || "$protocol" == "vless" ]]; then
+        echo "UUID: 1) Generar uno nuevo   2) Pegar uno existente"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega el UUID: " uuid
+        else
+            uuid="$(gen_uuid)"
+        fi
+    elif [[ "$protocol" == "shadowsocks" ]]; then
+        echo "Contraseña Shadowsocks: 1) Generar   2) Pegar (base64 16/32 bytes)"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega la contraseña: " uuid
+        else
+            uuid="$(python3 -c "import base64,os;print(base64.b64encode(os.urandom(16)).decode())")"
+        fi
+    else
+        echo "Contraseña: 1) Generar   2) Pegar una"
+        read -rp "Elige [1]: " opt; opt="${opt:-1}"
+        if [[ "$opt" == "2" ]]; then
+            read -rp "Pega la contraseña: " uuid
+        else
+            uuid="$(gen_uuid)"
+        fi
+    fi
+    read -rp "Días de vigencia (0 = sin vencimiento) [30]: " days; days="${days:-30}"
+    read -rp "Cantidad de GB (0 = ilimitado) [0]: " gb; gb="${gb:-0}"
+    local expiry; expiry="$(days_to_expiry "$days")"
+    python3 - "$DATA_FILE" "$idx" "$name" "$uuid" "$expiry" "$gb" <<'PY'
+import json, sys
+f, idx, name, uuid, expiry, gb = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6])
+data = json.load(open(f))
+for ib in data["inbounds"]:
+    for c in ib["clients"]:
+        if c["uuid"].lower() == uuid.lower():
+            print("UUID_REPETIDO"); sys.exit(0)
+data["inbounds"][idx]["clients"].append(
+    {"name": name, "uuid": uuid, "expiry": expiry, "enable": True,
+     "quotaGB": gb, "usedBytes": 0})
+json.dump(data, open(f, "w"), indent=2)
+print("OK")
+PY
+    ok "Usuario creado: $name"
+    echo -e "  Credencial: ${GREEN}$uuid${PLAIN}"
+    if [[ "$days" != "0" ]]; then echo "  Vence en $days días."; else echo "  Sin vencimiento."; fi
+    if [[ "$gb" != "0" ]]; then echo "  Cuota: $gb GB."; else echo "  GB ilimitados."; fi
+    apply_config
+    print_user_link "$idx" "$uuid"
+}
+
+list_inbounds() {
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+if not data["inbounds"]:
+    print("  (sin inbounds todavía)")
+for i, ib in enumerate(data["inbounds"], 1):
+    print(f"  {i}) {ib['tag']}  {ib['protocol'].upper()} {ib['network']}  puerto {ib['port']}  host {ib.get('host','-')}  usuarios {len(ib['clients'])}")
+PY
+}
+
+list_users() {
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys, time, math
+data = json.load(open(sys.argv[1])); now = time.time()
+for ib in data["inbounds"]:
+    print(f"[{ib['tag']}] {ib['protocol'].upper()} :{ib['port']}")
+    if not ib["clients"]:
+        print("   (sin usuarios)")
+    for c in ib["clients"]:
+        exp = c.get("expiry", 0)
+        if not exp:
+            estado = "sin vencimiento"
+        elif exp <= now:
+            estado = "VENCIDO"
+        else:
+            estado = f"{int(math.ceil((exp-now)/86400))} días"
+        activo = "activo" if c.get("enable", True) else "deshabilitado"
+        quota = c.get("quotaGB", 0)
+        usado = c.get("usedBytes", 0) / 1e9
+        if quota:
+            consumo = f"{usado:.2f}/{quota:g} GB"
+            if usado >= quota:
+                consumo += " AGOTADO"
+        else:
+            consumo = f"{usado:.2f} GB (ilimitado)"
+        print(f"   - {c['name']}  {c['uuid']}  {estado}  {consumo}  ({activo})")
+PY
+}
+
+open_ports() {
+    local port; port="$(py_get checkPort)"
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+        ufw allow "$port/tcp" >/dev/null 2>&1
+        python3 - "$DATA_FILE" <<'PY' | while read -r p; do ufw allow "$p/tcp" >/dev/null 2>&1; done
+import json, sys
+for ib in json.load(open(sys.argv[1])).get("inbounds", []):
+    print(ib["port"])
+PY
+    fi
+}
+
+pick_inbound() {
+    list_inbounds >&2
+    read -rp "Número de inbound: " n
+    local count; count="$(python3 -c "import json;print(len(json.load(open('$DATA_FILE'))['inbounds']))")"
+    if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > count )); then
+        err "Número inválido."; return 1
+    fi
+    echo $((n - 1))
+}
+
+pick_user() {
+    list_users >&2
+    read -rp "UUID o nombre del usuario: " q
+    python3 - "$DATA_FILE" "$q" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1])); q = sys.argv[2].lower()
+for i, ib in enumerate(data["inbounds"]):
+    for j, c in enumerate(ib["clients"]):
+        if c["uuid"].lower() == q or c["name"].lower() == q:
+            print(f"{i} {j}"); sys.exit(0)
+print("")
+PY
+}
+
+print_user_link() {
+    local idx="$1" uuid="$2"
+    local addr; addr="$(server_address)"
+    local link
+    link="$(python3 - "$DATA_FILE" "$idx" "$uuid" "$addr" <<'PY'
+import json, sys, base64
+f, idx, uuid, addr = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+data = json.load(open(f)); ib = data["inbounds"][idx]
+c = next(x for x in ib["clients"] if x["uuid"].lower() == uuid.lower())
+proto = ib["protocol"]; net = ib.get("network", "xhttp")
+sec = ib.get("security", "none"); host = ib.get("host", ""); path = ib.get("path", "/")
+if proto == "vmess":
+    v = {"v": "2", "ps": c["name"], "add": addr, "port": str(ib["port"]),
+         "id": c["uuid"], "aid": "0", "scy": "auto", "net": net,
+         "type": "none", "host": host, "path": path,
+         "tls": "tls" if sec == "tls" else "", "sni": addr if sec == "tls" else ""}
+    print("vmess://" + base64.b64encode(json.dumps(v).encode()).decode())
+elif proto in ("vless", "trojan"):
+    q = f"type={net}&host={host}&path={path}"
+    if proto == "vless":
+        q = "encryption=none&" + q
+    if sec == "reality":
+        dest = ib.get("realityDest", "www.microsoft.com:443")
+        q += (f"&security=reality&sni={dest.rsplit(':',1)[0]}&fp=chrome"
+              f"&pbk={ib.get('realityPublicKey','')}&sid={ib.get('realityShortId','')}")
+        if proto == "vless" and net == "tcp":
+            q += "&flow=xtls-rprx-vision"
+    elif sec == "tls":
+        q += f"&security=tls&sni={addr}"
+    print(f"{proto}://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}")
+elif proto == "shadowsocks":
+    userinfo = base64.urlsafe_b64encode(
+        f"{ib.get('method','2022-blake3-aes-128-gcm')}:{ib.get('serverPassword','')}:{c['uuid']}".encode()
+    ).decode().rstrip("=")
+    print(f"ss://{userinfo}@{addr}:{ib['port']}#{c['name']}")
+else:
+    print(f"{proto.upper()} {addr}:{ib['port']} usuario {c['name']} contraseña {c['uuid']}")
+PY
+)"
+    echo
+    echo -e "${GREEN}Enlace / datos de conexión:${PLAIN}"
+    echo "$link"
+    echo
+    echo "Chequeo de vencimiento (CheckUser en el GEN): $addr:$(py_get checkPort)"
+    mkdir -p "$BASE_DIR"
+    echo "$link" >> "$BASE_DIR/enlaces.txt"
+    if command -v qrencode >/dev/null 2>&1; then
+        echo "QR del enlace:"
+        qrencode -t ANSIUTF8 "$link" 2>/dev/null || true
+    fi
+}
+
+renew_user() {
+    local pos; pos="$(pick_user)"
+    [[ -z "$pos" ]] && { err "Usuario no encontrado."; return; }
+    read -rp "Días a sumar desde hoy [30]: " days; days="${days:-30}"
+    python3 - "$DATA_FILE" $pos "$days" <<'PY'
+import json, sys, time
+f, i, j, days = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+data = json.load(open(f)); c = data["inbounds"][i]["clients"][j]
+base = max(c.get("expiry", 0), int(time.time()))
+c["expiry"] = base + days * 86400 if days > 0 else 0
+c["enable"] = True
+json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "Usuario renovado."
+    apply_config
+}
+
+set_domain() {
+    echo "Dominio actual: $(py_get domain)"
+    read -rp "Dominio del servidor (vacío = usar la IP): " d
+    python3 - "$DATA_FILE" "$d" <<'PY'
+import json, sys
+f = sys.argv[1]; data = json.load(open(f))
+data["domain"] = sys.argv[2]; json.dump(data, open(f, "w"), indent=2)
+PY
+    ok "Dominio guardado. Los enlaces nuevos lo usarán."
+}
+
+show_link() {
+    local pos; pos="$(pick_user)"
+    [[ -z "$pos" ]] && { err "Usuario no encontrado."; return; }
+    local idx j
+    read -r idx j <<< "$pos"
+    local uuid
+    uuid="$(python3 -c "import json;d=json.load(open('$DATA_FILE'));print(d['inbounds'][$idx]['clients'][$j]['uuid'])")"
+    print_user_link "$idx" "$uuid"
+}
+
+telegram_menu() {
+    echo "Bot de Telegram: te informa del servicio y avisa"
+    echo "cuando un usuario vence o agota sus GB."
+    echo
+    echo "1) Configurar token y chat"
+    echo "2) Enviar mensaje de prueba"
+    echo "3) Estado del bot"
+    echo "0) Volver"
+    read -rp "Elige: " o
+    case "$o" in
+        1)
+            echo "Crea el bot con @BotFather en Telegram (/newbot)"
+            echo "y copia el token. Tu chat ID lo ves con @userinfobot."
+            read -rp "Token del bot: " token
+            read -rp "Tu chat ID: " chat
+            python3 - "$DATA_FILE" "$token" "$chat" <<'PY'
+import json, sys
+f = sys.argv[1]; data = json.load(open(f))
+data["telegram"] = {"token": sys.argv[2], "chatId": sys.argv[3]}
+json.dump(data, open(f, "w"), indent=2)
+PY
+            write_bot
+            systemctl restart xraypro-bot
+            telegram_send "✅ Bot XRAYPRO conectado. Escribe /estado para ver el servicio."
+            ok "Bot configurado. Revisa tu Telegram: debe llegar el mensaje de conexión."
+            ;;
+        2)
+            telegram_send "🔔 Prueba de XRAYPRO: el bot funciona."
+            ok "Mensaje de prueba enviado (si el token y el chat están bien)."
+            ;;
+        3)
+            echo "Bot: $(systemctl is-active xraypro-bot)"
+            ;;
+    esac
+}
+
+telegram_send() {
+    local token chat
+    token="$(python3 -c "import json;print(json.load(open('$DATA_FILE')).get('telegram',{}).get('token',''))" 2>/dev/null)"
+    chat="$(python3 -c "import json;print(json.load(open('$DATA_FILE')).get('telegram',{}).get('chatId',''))" 2>/dev/null)"
+    [[ -z "$token" || -z "$chat" ]] && return 0
+    curl -s -X POST "https://api.telegram.org/bot$token/sendMessage"         -d chat_id="$chat" --data-urlencode text="$1" >/dev/null 2>&1 || true
+}
+
+toggle_user() {
+    local pos; pos="$(pick_user)"
+    [[ -z "$pos" ]] && { err "Usuario no encontrado."; return; }
+    python3 - "$DATA_FILE" $pos <<'PY'
+import json, sys
+f, i, j = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+data = json.load(open(f)); c = data["inbounds"][i]["clients"][j]
+c["enable"] = not c.get("enable", True)
+json.dump(data, open(f, "w"), indent=2)
+print("activado" if c["enable"] else "deshabilitado")
+PY
+    apply_config
+}
+
+write_services() {
+    cat > /etc/systemd/system/xray.service <<EOF
+[Unit]
+Description=Xray Service (XRAYPRO)
+After=network.target nss-lookup.target
+
+[Service]
+User=root
+ExecStart=$XRAY_BIN run -config $XRAY_CONF
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > /etc/systemd/system/xraypro-check.service <<EOF
+[Unit]
+Description=XRAYPRO UUID expiry check (puerto 89)
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $CHECK_PY
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > /etc/systemd/system/xraypro-expire.service <<EOF
+[Unit]
+Description=XRAYPRO: apaga usuarios vencidos
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $MENU_CMD expire-now
+EOF
+    cat > /etc/systemd/system/xraypro-expire.timer <<'EOF'
+[Unit]
+Description=XRAYPRO: revisión de vencimientos y GB cada 5 minutos
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xray xraypro-check xraypro-expire.timer >/dev/null 2>&1
+}
+
+submenu_servicio() {
+    while true; do
+        render_submenu cyan "SERVICIO" \
+            "1) Estado del servicio" \
+            "2) Reiniciar servicios" \
+            "3) Actualizar núcleo Xray"
+        read -rp "Elige: " op
+        case "$op" in
+            1) svc_status ;; 2) systemctl restart xray xraypro-check; ok "Servicios reiniciados." ;; 3) update_xray ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+submenu_inbounds() {
+    while true; do
+        render_submenu yellow "INBOUNDS" \
+            "1) Crear inbound" \
+            "2) Listar inbounds" \
+            "3) Borrar inbound"
+        read -rp "Elige: " op
+        case "$op" in
+            1) create_inbound ;; 2) list_inbounds ;; 3) delete_inbound ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+    done
+}
+
+submenu_usuarios() {
+    while true; do
+        render_submenu green "USUARIOS UUID" \
+            "1) Crear usuario (UUID, días y GB)" \
+            "2) Listar usuarios (días y GB)" \
+            "3) Renovar usuario (sumar días)" \
+            "4) Cambiar GB de un usuario" \
+            "5) Activar / deshabilitar usuario" \
+            "6) Borrar usuario" \
+            "7) Ver enlace de conexión"
+        read -rp "Elige: " op
+        case "$op" in
+            1) add_user ;; 2) list_users ;; 3) renew_user ;;
+            4) change_gb ;; 5) toggle_user ;; 6) delete_user ;;
+            7) show_link ;;
+            0) break ;; *) err "Opción no válida." ;;
         esac
     done
 }
