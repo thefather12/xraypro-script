@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.8"
+XRAYPRO_VERSION="4.9"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2584,7 +2584,10 @@ gen_stunnel_conf() {
         cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
         rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
     fi
+    mkdir -p /var/run/stunnel4
+    chown stunnel4:stunnel4 /var/run/stunnel4 2>/dev/null || true
     {
+        echo "pid = /var/run/stunnel4/xraypro.pid"
         echo "cert = /etc/stunnel/xraypro.pem"
         echo "client = no"
         local i=1
