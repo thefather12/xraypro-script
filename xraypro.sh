@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.3"
+XRAYPRO_VERSION="5.4"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -3029,6 +3029,24 @@ ssh_proto_estado() {  # clave nombre unit
         "Servicio: $unit" \
         "Activo desde: ${desde:-—}"
     systemctl status "$unit" --no-pager 2>/dev/null | head -8
+    if [[ "$clave" == "slowdns" ]]; then
+        local dom pub redir escucha
+        dom="$(ssh_svc_get slowdns domain)"
+        pub="$(ssh_svc_get slowdns pubkey)"
+        if iptables -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports "$(ssh_svc_get slowdns port)" 2>/dev/null; then
+            redir="sí (53 -> $(ssh_svc_get slowdns port))"
+        else
+            redir="NO (falta; reconfigura con la opción 1)"
+        fi
+        escucha="$(ss -ulnp 2>/dev/null | grep -E ":$(ssh_svc_get slowdns port) |:53 " | head -3)"
+        render_card cyan "SLOWDNS · DIAGNÓSTICO" \
+            "Dominio guardado: ${dom:-—}" \
+            "Llave pública: ${pub:-—}" \
+            "Redirección 53: $redir" \
+            "Escucha UDP: ${escucha:-sin escucha}"
+        echo "  Últimas líneas del registro:"
+        journalctl -u xraypro-slowdns -n 6 --no-pager 2>/dev/null | tail -6
+    fi
 }
 
 ssh_proto_menu() {  # clave nombre
