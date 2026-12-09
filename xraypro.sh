@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.6"
+XRAYPRO_VERSION="4.7"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -3558,7 +3558,8 @@ add_user() {
     protocol="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['inbounds'][$idx]['protocol'])")"
     local uuid
     if [[ "$protocol" == "vmess" || "$protocol" == "vless" ]]; then
-        echo "UUID: 1) Generar uno nuevo   2) Pegar uno existente"
+        render_submenu yellow "CREDENCIAL DEL USUARIO" \
+            "1) Generar un UUID nuevo" "2) Pegar un UUID existente"
         read -rp "Elige [1]: " opt; opt="${opt:-1}"
         if [[ "$opt" == "2" ]]; then
             read -rp "Pega el UUID: " uuid
@@ -3566,7 +3567,8 @@ add_user() {
             uuid="$(gen_uuid)"
         fi
     elif [[ "$protocol" == "shadowsocks" ]]; then
-        echo "Contraseña Shadowsocks: 1) Generar   2) Pegar (base64 16/32 bytes)"
+        render_submenu yellow "CONTRASEÑA SHADOWSOCKS" \
+            "1) Generar" "2) Pegar (base64 16/32 bytes)"
         read -rp "Elige [1]: " opt; opt="${opt:-1}"
         if [[ "$opt" == "2" ]]; then
             read -rp "Pega la contraseña: " uuid
@@ -3574,7 +3576,8 @@ add_user() {
             uuid="$(python3 -c "import base64,os;print(base64.b64encode(os.urandom(16)).decode())")"
         fi
     else
-        echo "Contraseña: 1) Generar   2) Pegar una"
+        render_submenu yellow "CONTRASEÑA DEL USUARIO" \
+            "1) Generar" "2) Pegar una"
         read -rp "Elige [1]: " opt; opt="${opt:-1}"
         if [[ "$opt" == "2" ]]; then
             read -rp "Pega la contraseña: " uuid
@@ -3667,9 +3670,8 @@ PY
 }
 
 create_inbound() {
-    echo "Protocolo:"
-    echo "  1) VMess   2) VLESS   3) Trojan"
-    echo "  4) Shadowsocks   5) SOCKS   6) HTTP"
+    render_submenu yellow "CREAR INBOUND · PROTOCOLO" \
+        "1) VMess" "2) VLESS" "3) Trojan" "4) Shadowsocks" "5) SOCKS" "6) HTTP"
     read -rp "Elige [1]: " proto; proto="${proto:-1}"
     local protocol="vmess"
     case "$proto" in
@@ -3679,32 +3681,35 @@ create_inbound() {
     esac
     local network="tcp" security="none" host="" path="/" xmode="packet-up" xpadding="default"
     if [[ "$protocol" != "shadowsocks" && "$protocol" != "socks" && "$protocol" != "http" ]]; then
-        echo "Transporte:"
-        echo "  1) XHTTP   2) WebSocket   3) TCP"
-        echo "  4) gRPC    5) HTTPUpgrade   6) mKCP"
+        render_submenu yellow "CREAR INBOUND · TRANSPORTE" \
+            "1) XHTTP" "2) WebSocket" "3) TCP" "4) gRPC" "5) HTTPUpgrade" "6) mKCP"
         read -rp "Elige [1]: " net; net="${net:-1}"
         case "$net" in
             2) network="ws" ;; 3) network="tcp" ;; 4) network="grpc" ;;
             5) network="httpupgrade" ;; 6) network="mkcp" ;; *) network="xhttp" ;;
         esac
         if [[ "$protocol" == "vless" || "$protocol" == "trojan" ]]; then
-            echo "Seguridad: 1) Ninguna   2) Reality   3) TLS"
+            render_submenu yellow "CREAR INBOUND · SEGURIDAD" \
+                "1) Ninguna" "2) Reality" "3) TLS (certificado autofirmado)"
             read -rp "Elige [1]: " sec; sec="${sec:-1}"
             case "$sec" in
                 2) security="reality" ;; 3) security="tls" ;; *) security="none" ;;
             esac
         elif [[ "$protocol" == "vmess" ]]; then
-            echo "Seguridad: 1) Ninguna   2) TLS"
+            render_submenu yellow "CREAR INBOUND · SEGURIDAD" \
+                "1) Ninguna" "2) TLS (certificado autofirmado)"
             read -rp "Elige [1]: " sec; sec="${sec:-1}"
             [[ "$sec" == "2" ]] && security="tls"
         fi
         if [[ "$network" == "xhttp" ]]; then
-            echo "Mode XHTTP: 1) packet-up   2) auto   3) stream-up   4) stream-one"
+            render_submenu yellow "CREAR INBOUND · MODE XHTTP" \
+                "1) packet-up" "2) auto" "3) stream-up" "4) stream-one"
             read -rp "Elige [1]: " md; md="${md:-1}"
             case "$md" in
                 2) xmode="auto" ;; 3) xmode="stream-up" ;; 4) xmode="stream-one" ;; *) xmode="packet-up" ;;
             esac
-            echo "Padding XHTTP: 1) Por defecto   2) Sin padding   3) Personalizado"
+            render_submenu yellow "CREAR INBOUND · PADDING XHTTP" \
+                "1) Por defecto" "2) Sin padding" "3) Personalizado"
             read -rp "Elige [1]: " pd; pd="${pd:-1}"
             case "$pd" in
                 2) xpadding="0" ;;
@@ -3719,6 +3724,10 @@ create_inbound() {
             read -rp "Ruta (path) [/]: " path; path="${path:-/}"
         fi
     fi
+    render_card cyan "RESUMEN DEL INBOUND" \
+        "Protocolo: $protocol" \
+        "Transporte: $network" \
+        "Seguridad: $security"
     read -rp "Puerto [443]: " port; port="${port:-443}"
     read -rp "Nombre del inbound [${protocol}-${port}]: " tag; tag="${tag:-${protocol}-${port}}"
     local dest=""
