@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.0"
+XRAYPRO_VERSION="5.1"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -448,8 +448,8 @@ def estado_text(data):
 
 
 # ---------- SSH ----------
-SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "stunnel4",
-             "sslh": "sslh", "ws": "xraypro-ws", "wss": "stunnel4", "udpgw": "xraypro-udpgw",
+SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "xraypro-stunnel",
+             "sslh": "sslh", "ws": "xraypro-ws", "wss": "xraypro-stunnel", "udpgw": "xraypro-udpgw",
              "slowdns": "xraypro-slowdns", "bhttp": "xraypro-bhttp",
              "squid": "squid", "openvpn": "openvpn-server@xraypro",
              "udpcustom": "xraypro-udpcustom", "hysteria": "xraypro-hysteria",
@@ -2534,7 +2534,7 @@ ssh_status() {
         case "$svc" in
             openssh) systemctl is-active --quiet ssh 2>/dev/null && estado="activo" ;;
             dropbear) systemctl is-active --quiet dropbear 2>/dev/null && estado="activo" ;;
-            stunnel) systemctl is-active --quiet stunnel4 2>/dev/null && estado="activo" ;;
+            stunnel) systemctl is-active --quiet xraypro-stunnel 2>/dev/null && estado="activo" ;;
             sslh) systemctl is-active --quiet sslh 2>/dev/null && estado="activo" ;;
             ws) systemctl is-active --quiet xraypro-ws 2>/dev/null && estado="activo" ;;
             udpgw) systemctl is-active --quiet xraypro-udpgw 2>/dev/null && estado="activo" ;;
@@ -2576,6 +2576,26 @@ ssh_ask_ports() {  # clave -> eco de la lista elegida
     echo "$lista"
 }
 
+stunnel_unit_write() {
+    cat > /etc/systemd/system/xraypro-stunnel.service <<'UNIT'
+[Unit]
+Description=XRAYPRO Stunnel (SSL -> SSH)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/stunnel /etc/stunnel/xraypro.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl disable stunnel4 >/dev/null 2>&1 || true
+    systemctl enable xraypro-stunnel >/dev/null 2>&1 || true
+}
+
 gen_stunnel_conf() {
     mkdir -p /etc/stunnel
     if [[ ! -f /etc/stunnel/xraypro.pem ]]; then
@@ -2584,10 +2604,8 @@ gen_stunnel_conf() {
         cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
         rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
     fi
-    mkdir -p /var/run/stunnel4
-    chown stunnel4:stunnel4 /var/run/stunnel4 2>/dev/null || true
     {
-        echo "pid = /var/run/stunnel4/xraypro.pid"
+        echo "foreground = yes"
         echo "cert = /etc/stunnel/xraypro.pem"
         echo "client = no"
         local i=1
@@ -2613,7 +2631,8 @@ gen_stunnel_conf() {
             done
         fi
     } > /etc/stunnel/xraypro.conf
-    systemctl restart stunnel4 2>/dev/null || true
+    stunnel_unit_write
+    systemctl restart xraypro-stunnel 2>/dev/null || true
 }
 
 setup_openssh() {
@@ -2669,23 +2688,10 @@ setup_stunnel() {
     ssh_apt stunnel4
     local lista; lista="$(ssh_ask_ports stunnel)"
     ssh_ports_set stunnel "$lista"; ssh_svc_set stunnel enabled True
-    # Debian trae stunnel4 desactivado por defecto (ENABLED=0).
-    if [[ -f /etc/default/stunnel4 ]]; then
-        sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4
-        grep -q '^ENABLED=' /etc/default/stunnel4 || echo "ENABLED=1" >> /etc/default/stunnel4
-    fi
     gen_stunnel_conf
-    # El init de Debian revisa TODOS los .conf de /etc/stunnel: uno de
-    # ejemplo sin pid= tumba el servicio aunque el nuestro esté bien.
-    for f in /etc/stunnel/*.conf; do
-        [[ "$f" == "/etc/stunnel/xraypro.conf" ]] && continue
-        grep -q '^pid' "$f" 2>/dev/null || mv "$f" "$f.bak-xraypro" 2>/dev/null || true
-    done
     for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
-    systemctl enable stunnel4 >/dev/null 2>&1
-    systemctl restart stunnel4 2>/dev/null || true
     sleep 1
-    if systemctl is-active --quiet stunnel4; then
+    if systemctl is-active --quiet xraypro-stunnel; then
         ok "Stunnel (SSL) en puertos: $lista -> SSH"
     else
         err "Stunnel no arrancó. Motivo probable: el puerto ya está en uso."
@@ -2695,7 +2701,7 @@ setup_stunnel() {
             [[ -n "$ocupante" ]] && echo "  Puerto $p ocupado por: $ocupante"
         done
         echo "  Registro del servicio:"
-        journalctl -u stunnel4 -n 8 --no-pager 2>/dev/null | tail -8
+        journalctl -u xraypro-stunnel -n 8 --no-pager 2>/dev/null | tail -8
     fi
 }
 
@@ -2709,7 +2715,6 @@ setup_wss() {
     fi
     gen_stunnel_conf
     for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
-    systemctl enable stunnel4 >/dev/null 2>&1
     ok "WebSocket+SSL (WSS) en puertos: $lista -> WS -> SSH"
 }
 
@@ -2907,10 +2912,10 @@ server_address() {
 ssh_proto_unit() {
     case "$1" in
         openssh) echo "ssh" ;; dropbear) echo "dropbear" ;;
-        stunnel) echo "stunnel4" ;; sslh) echo "sslh" ;;
+        stunnel) echo "xraypro-stunnel" ;; sslh) echo "sslh" ;;
         ws) echo "xraypro-ws" ;; udpgw) echo "xraypro-udpgw" ;;
         slowdns) echo "xraypro-slowdns" ;; bhttp) echo "xraypro-bhttp" ;;
-        wss) echo "stunnel4" ;; squid) echo "squid" ;;
+        wss) echo "xraypro-stunnel" ;; squid) echo "squid" ;;
         openvpn) echo "openvpn-server@xraypro" ;;
         udpcustom) echo "xraypro-udpcustom" ;; hysteria) echo "xraypro-hysteria" ;;
         py_*) echo "xraypro-$1" ;;
