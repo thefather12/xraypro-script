@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.4"
+XRAYPRO_VERSION="5.5"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2715,6 +2715,24 @@ setup_stunnel() {
     ssh_apt stunnel4
     local lista; lista="$(ssh_ask_ports stunnel)"
     ssh_ports_set stunnel "$lista"; ssh_svc_set stunnel enabled True
+    # El servicio stunnel4 de Debian (si quedó activo de una instalación
+    # anterior) se queda con el puerto y el nuestro no puede arrancar:
+    # se apaga y se desactiva antes de levantar el de XRAYPRO.
+    systemctl disable --now stunnel4 2>/dev/null || true
+    systemctl disable --now stunnel 2>/dev/null || true
+    systemctl stop xraypro-stunnel 2>/dev/null || true
+    sleep 1
+    for p in $(echo "$lista" | tr ',' ' '); do
+        local pid_ocupante
+        pid_ocupante="$(ss -tlnp 2>/dev/null | grep ":$p " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+        if [[ -n "$pid_ocupante" ]]; then
+            local proc; proc="$(cat /proc/$pid_ocupante/comm 2>/dev/null)"
+            if [[ "$proc" == "stunnel4" || "$proc" == "stunnel" ]]; then
+                kill "$pid_ocupante" 2>/dev/null || true
+                sleep 1
+            fi
+        fi
+    done
     gen_stunnel_conf
     for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
     sleep 1
