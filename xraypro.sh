@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.2"
+XRAYPRO_VERSION="5.3"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2460,8 +2460,19 @@ setup_slowdns() {
         local arch; arch="$(uname -m)"
         local asset="dnstt-server-linux-amd64"
         [[ "$arch" == "aarch64" ]] && asset="dnstt-server-linux-arm64"
-        curl -Ls -o /usr/local/bin/dnstt-server "https://www.bamsoftware.com/software/dnstt/$asset" 2>/dev/null || true
+        curl -Ls -o /usr/local/bin/dnstt-server "https://github.com/net2share/dnstt/releases/download/latest/$asset" 2>/dev/null || true
         chmod +x /usr/local/bin/dnstt-server 2>/dev/null || true
+        if ! /usr/local/bin/dnstt-server -h >/dev/null 2>&1; then
+            info "La descarga no sirvió; compilando dnstt desde el código fuente..."
+            ssh_apt golang-go git
+            rm -rf /tmp/dnstt-src
+            git clone -q https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt-src 2>/dev/null || true
+            (cd /tmp/dnstt-src/dnstt-server && go build -o /usr/local/bin/dnstt-server . 2>/dev/null) || true
+        fi
+    fi
+    if [[ ! -x /usr/local/bin/dnstt-server ]]; then
+        err "No se pudo obtener dnstt-server. Revisa la conexión del servidor."
+        return
     fi
     mkdir -p "$BASE_DIR/slowdns"
     if [[ ! -f "$BASE_DIR/slowdns/server.key" ]]; then
@@ -2476,6 +2487,8 @@ After=network.target
 
 [Service]
 User=root
+ExecStartPre=/bin/sh -c "iptables -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports $(ssh_svc_get slowdns port) 2>/dev/null || iptables -t nat -I PREROUTING -p udp --dport 53 -j REDIRECT --to-ports $(ssh_svc_get slowdns port)"
+ExecStartPre=/bin/sh -c "iptables -C INPUT -p udp --dport $(ssh_svc_get slowdns port) -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport $(ssh_svc_get slowdns port) -j ACCEPT"
 ExecStart=/usr/local/bin/dnstt-server -udp :$(ssh_svc_get slowdns port) -privkey-file $BASE_DIR/slowdns/server.key $dominio 127.0.0.1:$(ssh_svc_get openssh port)
 Restart=on-failure
 
@@ -2486,9 +2499,21 @@ EOF
     systemctl enable xraypro-slowdns >/dev/null 2>&1
     systemctl restart xraypro-slowdns 2>/dev/null || true
     ssh_fw_open "$(ssh_svc_get slowdns port)" udp
-    ok "SlowDNS activo: $dominio"
-    echo -e "  Llave pública (para la app): ${GREEN}$pub${PLAIN}"
-    echo "  Recuerda redirigir el puerto 53 UDP a $(ssh_svc_get slowdns port) si tu DNS lo exige."
+    ssh_fw_open 53 udp
+    sleep 1
+    local base; base="$(echo "$dominio" | cut -d. -f2-)"
+    if systemctl is-active --quiet xraypro-slowdns; then
+        ok "SlowDNS activo: $dominio"
+    else
+        err "SlowDNS no arrancó. Registro:"
+        journalctl -u xraypro-slowdns -n 8 --no-pager 2>/dev/null | tail -8
+    fi
+    render_card cyan "SLOWDNS · DATOS PARA LA APP Y EL DNS" \
+        "Dominio túnel: $dominio" \
+        "Llave pública: $pub" \
+        "DNS de la app: 8.8.8.8 (o el del operador)" \
+        "Registro A:   ns.$base -> $(server_address)" \
+        "Registro NS:  $dominio -> ns.$base"
 }
 
 setup_bhttp() {
