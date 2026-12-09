@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.7"
+XRAYPRO_VERSION="5.8"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1243,7 +1243,18 @@ panel_https() {
     systemctl is-active --quiet x-ui 2>/dev/null && xui_on=1
     systemctl stop xraypro-ws 2>/dev/null || true
     systemctl stop x-ui 2>/dev/null || true
-    sleep 1
+    systemctl stop xray 2>/dev/null || true
+    # Esperar a que el puerto 80 quede libre (el Xray del panel puede tardar en soltarlo)
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        ss -ltn 2>/dev/null | grep -q ':80 ' || break
+        sleep 1
+    done
+    if ss -ltn 2>/dev/null | grep -q ':80 '; then
+        info "El puerto 80 sigue ocupado por: $(ss -ltnp 2>/dev/null | grep ':80 ' | head -1)"
+        fuser -k 80/tcp >/dev/null 2>&1 || true
+        sleep 2
+    fi
     certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
     local rc=$?
     [[ "$ws_on" == "1" ]] && systemctl restart xraypro-ws 2>/dev/null || true
