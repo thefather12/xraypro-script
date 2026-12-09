@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.1"
+XRAYPRO_VERSION="5.2"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2598,9 +2598,11 @@ UNIT
 
 gen_stunnel_conf() {
     mkdir -p /etc/stunnel
-    if [[ ! -f /etc/stunnel/xraypro.pem ]]; then
+    # Certificado válido o regenerar: uno corrupto tumba Stunnel al
+    # arrancar sin decir el motivo en las últimas líneas del registro.
+    if ! openssl x509 -noout -in /etc/stunnel/xraypro.pem >/dev/null 2>&1; then
         openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/xp_key.pem \
-            -out /tmp/xp_cert.pem -days 3650 -subj "/CN=$(server_address)" >/dev/null 2>&1
+            -out /tmp/xp_cert.pem -days 3650 -subj "/CN=xraypro" >/dev/null 2>&1
         cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
         rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
     fi
@@ -2701,7 +2703,8 @@ setup_stunnel() {
             [[ -n "$ocupante" ]] && echo "  Puerto $p ocupado por: $ocupante"
         done
         echo "  Registro del servicio:"
-        journalctl -u xraypro-stunnel -n 8 --no-pager 2>/dev/null | tail -8
+        journalctl -u xraypro-stunnel -n 30 --no-pager 2>/dev/null | grep -iE "error|fail|bind|cert|cannot|invalid" | tail -8
+        journalctl -u xraypro-stunnel -n 6 --no-pager 2>/dev/null | tail -6
     fi
 }
 
