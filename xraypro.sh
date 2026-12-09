@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.5"
+XRAYPRO_VERSION="4.6"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -3803,6 +3803,14 @@ PY
 }
 
 gen_config() {
+    mkdir -p "$(dirname "$XRAY_CONF")"
+    # Certificado autofirmado para inbounds con TLS (se genera una vez).
+    if [[ ! -f "$(dirname "$XRAY_CONF")/xraypro.crt" ]]; then
+        openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -keyout "$(dirname "$XRAY_CONF")/xraypro.key" \
+            -out "$(dirname "$XRAY_CONF")/xraypro.crt" \
+            -subj "/CN=xraypro" >/dev/null 2>&1 || true
+    fi
     python3 - "$DATA_FILE" "$XRAY_CONF" <<'PY'
 import json, sys, time
 data = json.load(open(sys.argv[1]))
@@ -3829,6 +3837,14 @@ for ib in data.get("inbounds", []):
         settings = {"clients": clients, "decryption": "none"}
     net = ib.get("network", "xhttp")
     stream = {"network": net, "security": "none"}
+    if ib.get("security") == "tls":
+        import os
+        d = os.path.dirname(sys.argv[2])
+        stream["security"] = "tls"
+        stream["tlsSettings"] = {"certificates": [{
+            "certificateFile": d + "/xraypro.crt",
+            "keyFile": d + "/xraypro.key",
+        }]}
     if net == "xhttp":
         stream["xhttpSettings"] = {
             "host": ib.get("host", ""), "path": ib.get("path", "/"),
@@ -3863,6 +3879,9 @@ config = {
     "routing": {"domainStrategy": "IPIfNonMatch", "rules": [
         {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
     ]},
+}
+json.dump(config, open(sys.argv[2], "w"), indent=2)
+PY
 }
 
 gen_uuid() { cat /proc/sys/kernel/random/uuid; }
