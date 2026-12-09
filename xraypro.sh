@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.7"
+XRAYPRO_VERSION="4.8"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2600,13 +2600,15 @@ gen_stunnel_conf() {
             echo "accept = $pyd"
             echo "connect = 127.0.0.1:18080"
         fi
-        i=1
-        for p in $(ssh_ports_get wss | tr ',' ' '); do
-            echo "[ws-ssl-$i]"
-            echo "accept = $p"
-            echo "connect = 127.0.0.1:$(ssh_svc_get ws port)"
-            i=$((i+1))
-        done
+        if [[ "$(ssh_svc_get wss enabled)" == "True" ]]; then
+            i=1
+            for p in $(ssh_ports_get wss | tr ',' ' '); do
+                echo "[ws-ssl-$i]"
+                echo "accept = $p"
+                echo "connect = 127.0.0.1:$(ssh_svc_get ws port)"
+                i=$((i+1))
+            done
+        fi
     } > /etc/stunnel/xraypro.conf
     systemctl restart stunnel4 2>/dev/null || true
 }
@@ -2664,10 +2666,28 @@ setup_stunnel() {
     ssh_apt stunnel4
     local lista; lista="$(ssh_ask_ports stunnel)"
     ssh_ports_set stunnel "$lista"; ssh_svc_set stunnel enabled True
+    # Debian trae stunnel4 desactivado por defecto (ENABLED=0).
+    if [[ -f /etc/default/stunnel4 ]]; then
+        sed -i 's/^ENABLED=.*/ENABLED=1/' /etc/default/stunnel4
+        grep -q '^ENABLED=' /etc/default/stunnel4 || echo "ENABLED=1" >> /etc/default/stunnel4
+    fi
     gen_stunnel_conf
     for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
     systemctl enable stunnel4 >/dev/null 2>&1
-    ok "Stunnel (SSL) en puertos: $lista -> SSH"
+    systemctl restart stunnel4 2>/dev/null || true
+    sleep 1
+    if systemctl is-active --quiet stunnel4; then
+        ok "Stunnel (SSL) en puertos: $lista -> SSH"
+    else
+        err "Stunnel no arrancó. Motivo probable: el puerto ya está en uso."
+        for p in $(echo "$lista" | tr ',' ' '); do
+            local ocupante
+            ocupante="$(ss -tlnp 2>/dev/null | grep ":$p " | head -1)"
+            [[ -n "$ocupante" ]] && echo "  Puerto $p ocupado por: $ocupante"
+        done
+        echo "  Registro del servicio:"
+        journalctl -u stunnel4 -n 8 --no-pager 2>/dev/null | tail -8
+    fi
 }
 
 setup_wss() {
