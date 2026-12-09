@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.5"
+XRAYPRO_VERSION="5.6"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1109,6 +1109,128 @@ telegram_show_version() {
     fi
 }
 
+# ---------- panel web TX-UI ----------
+PANEL_DIR="/usr/local/x-ui"
+PANEL_BIN="$PANEL_DIR/x-ui"
+PANEL_PORT=8787
+PANEL_URL_BIN="https://github.com/thefather12/xraypro/releases/download/v1.0.0/x-ui-turbo"
+
+panel_instalado() { [[ -x "$PANEL_BIN" ]]; }
+
+panel_install() {
+    info "Descargando el panel TX-UI..."
+    mkdir -p "$PANEL_DIR/bin" /etc/x-ui
+    if ! curl -Ls --max-time 300 -o "$PANEL_BIN.tmp" "$PANEL_URL_BIN"; then
+        err "No se pudo descargar el panel. Revisa la conexión."
+        return
+    fi
+    mv "$PANEL_BIN.tmp" "$PANEL_BIN"
+    chmod +x "$PANEL_BIN"
+    # El panel corre su propio Xray desde bin/: se le copia el núcleo actual.
+    cp "$XRAY_BIN" "$PANEL_DIR/bin/xray-linux-amd64" 2>/dev/null || true
+    chmod +x "$PANEL_DIR/bin/xray-linux-amd64" 2>/dev/null || true
+    local xdir; xdir="$(dirname "$XRAY_BIN")"
+    cp "$xdir"/geoip.dat "$xdir"/geosite.dat "$PANEL_DIR/bin/" 2>/dev/null || true
+    cat > /etc/systemd/system/x-ui.service <<EOF
+[Unit]
+Description=TX-UI Panel (XRAYPRO)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=$PANEL_DIR
+ExecStart=$PANEL_BIN
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    if [[ ! -f "$BASE_DIR/panel_cred.txt" ]]; then
+        local pass; pass="$(tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 12)"
+        "$PANEL_BIN" setting -username admin -password "$pass" -port "$PANEL_PORT" >/dev/null 2>&1
+        printf 'usuario=admin\ncontrasena=%s\npuerto=%s\n' "$pass" "$PANEL_PORT" > "$BASE_DIR/panel_cred.txt"
+        chmod 600 "$BASE_DIR/panel_cred.txt"
+    fi
+    ok "Panel TX-UI instalado. Enciéndelo con la opción 2 (modo panel)."
+    panel_estado
+}
+
+panel_encender() {
+    panel_instalado || { err "Primero instala el panel (opción 1)."; return; }
+    touch "$BASE_DIR/panel_mode"
+    systemctl stop xray 2>/dev/null || true
+    systemctl stop xraypro-check 2>/dev/null || true
+    systemctl enable x-ui >/dev/null 2>&1
+    systemctl restart x-ui 2>/dev/null || true
+    ssh_fw_open "$PANEL_PORT" tcp
+    sleep 2
+    if systemctl is-active --quiet x-ui; then
+        ok "Modo panel ACTIVO: TX-UI manda en Xray y responde el chequeo UUID en el 89."
+    else
+        err "El panel no arrancó. Registro:"
+        journalctl -u x-ui -n 8 --no-pager 2>/dev/null | tail -8
+    fi
+    panel_estado
+}
+
+panel_apagar() {
+    rm -f "$BASE_DIR/panel_mode"
+    systemctl stop x-ui 2>/dev/null || true
+    systemctl disable x-ui >/dev/null 2>&1 || true
+    ok "Modo panel apagado. El script vuelve a mandar en Xray."
+    apply_config
+}
+
+panel_estado() {
+    local est modo="script"
+    est="$(systemctl is-active x-ui 2>/dev/null)"
+    panel_mode_on && modo="panel"
+    local usuario="—" contra="—"
+    if [[ -f "$BASE_DIR/panel_cred.txt" ]]; then
+        usuario="$(grep -m1 '^usuario=' "$BASE_DIR/panel_cred.txt" | cut -d= -f2)"
+        contra="$(grep -m1 '^contrasena=' "$BASE_DIR/panel_cred.txt" | cut -d= -f2)"
+    fi
+    render_card cyan "PANEL WEB TX-UI" \
+        "Estado:  $(marca_estado "$est")" \
+        "Modo Xray: $modo" \
+        "URL: http://$(server_address):$PANEL_PORT" \
+        "Usuario: $usuario" \
+        "Contraseña: $contra" \
+        "Chequeo UUID: puerto 89 (lo responde el panel en modo panel)"
+}
+
+panel_pass() {
+    panel_instalado || { err "Primero instala el panel (opción 1)."; return; }
+    local pass; pass="$(tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 12)"
+    "$PANEL_BIN" setting -username admin -password "$pass" >/dev/null 2>&1
+    printf 'usuario=admin\ncontrasena=%s\npuerto=%s\n' "$pass" "$PANEL_PORT" > "$BASE_DIR/panel_cred.txt"
+    chmod 600 "$BASE_DIR/panel_cred.txt"
+    systemctl restart x-ui 2>/dev/null || true
+    ok "Contraseña nueva del panel: $pass"
+}
+
+panel_menu() {
+    while true; do
+        local est; est="$(systemctl is-active x-ui 2>/dev/null)"
+        render_submenu cyan "PANEL WEB TX-UI" \
+            "Estado: $(marca_estado "$est")" \
+            "1) Instalar / actualizar panel" \
+            "2) Encender (modo panel: TX-UI manda en Xray)" \
+            "3) Apagar (modo script: XRAYPRO manda en Xray)" \
+            "4) Ver estado y credenciales" \
+            "5) Cambiar contraseña del panel"
+        read -rp "Elige: " op
+        case "$op" in
+            1) panel_install ;; 2) panel_encender ;; 3) panel_apagar ;;
+            4) panel_estado ;; 5) panel_pass ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
 menu() {
     while true; do
         clear
@@ -1124,6 +1246,7 @@ menu() {
             7) self_update ;;
             8) uninstall_all ;;
             9) show_version; pause ;;
+            10) panel_menu ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -3261,6 +3384,7 @@ line(CYAN, "6) 🤖 Bot de Telegram")
 line(CYAN, "7) 🔄 Actualizar XRAYPRO")
 line(CYAN, "8) 🗑  Desinstalar XRAYPRO")
 line(CYAN, "9) ℹ  Ver versión")
+line(CYAN, "10) 🌐 Panel web TX-UI")
 bottom(CYAN)
 print(f"  {WHITE}0) Salir{OFF}")
 PY
@@ -3268,6 +3392,9 @@ PY
 
 submenu_xray() {
     while true; do
+        if panel_mode_on; then
+            warn "Modo panel activo: los inbounds y usuarios Xray se gestionan en el panel TX-UI (menú principal → 10)."
+        fi
         render_submenu yellow "CUENTAS XRAY" \
             "1) Usuarios UUID" \
             "2) Inbounds" \
@@ -3708,7 +3835,13 @@ PY
     print_user_link "$idx" "$uuid"
 }
 
+panel_mode_on() { [[ -f "$BASE_DIR/panel_mode" ]]; }
+
 apply_config() {
+    if panel_mode_on; then
+        warn "Modo panel activo: el panel TX-UI manda en Xray. El script no toca la configuración."
+        return 0
+    fi
     gen_config
     if ! "$XRAY_BIN" run -test -config "$XRAY_CONF" >/dev/null 2>&1; then
         err "La configuración generada no pasó la prueba de Xray. No se aplicó."
