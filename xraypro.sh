@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.8"
+XRAYPRO_VERSION="5.9"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1244,20 +1244,31 @@ panel_https() {
     systemctl stop xraypro-ws 2>/dev/null || true
     systemctl stop x-ui 2>/dev/null || true
     systemctl stop xray 2>/dev/null || true
-    # Esperar a que el puerto 80 quede libre (el Xray del panel puede tardar en soltarlo)
+    # Liberar el puerto 80: detener el servicio dueño del proceso que lo ocupa
+    local svc80=""
+    local pid80; pid80="$(ss -ltnp 2>/dev/null | grep ':80 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+    if [[ -n "$pid80" ]]; then
+        svc80="$(grep -aoE '[A-Za-z0-9_.@-]+\.service' /proc/"$pid80"/cgroup 2>/dev/null | head -1)"
+        info "El puerto 80 lo ocupa $(ps -p "$pid80" -o comm= 2>/dev/null) (pid $pid80${svc80:+, servicio $svc80}). Lo pauso un momento..."
+        if [[ -n "$svc80" ]]; then
+            systemctl stop "$svc80" 2>/dev/null || true
+        fi
+        kill "$pid80" 2>/dev/null || true
+        sleep 2
+        if ss -ltn 2>/dev/null | grep -q ':80 '; then
+            kill -9 "$pid80" 2>/dev/null || true
+            sleep 2
+        fi
+    fi
     local i
     for i in 1 2 3 4 5 6 7 8 9 10; do
         ss -ltn 2>/dev/null | grep -q ':80 ' || break
         sleep 1
     done
-    if ss -ltn 2>/dev/null | grep -q ':80 '; then
-        info "El puerto 80 sigue ocupado por: $(ss -ltnp 2>/dev/null | grep ':80 ' | head -1)"
-        fuser -k 80/tcp >/dev/null 2>&1 || true
-        sleep 2
-    fi
     certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
     local rc=$?
     [[ "$ws_on" == "1" ]] && systemctl restart xraypro-ws 2>/dev/null || true
+    [[ -n "$svc80" && "$svc80" != "xraypro-ws.service" && "$svc80" != "x-ui.service" ]] && systemctl restart "$svc80" 2>/dev/null || true
     if [[ $rc -ne 0 || ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]]; then
         err "No se pudo obtener el certificado. Revisa que el dominio apunte a esta VPS y que el puerto 80 esté libre."
         [[ "$xui_on" == "1" ]] && systemctl restart x-ui 2>/dev/null || true
