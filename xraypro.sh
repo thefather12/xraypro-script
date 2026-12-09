@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="4.9"
+XRAYPRO_VERSION="5.0"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2675,6 +2675,12 @@ setup_stunnel() {
         grep -q '^ENABLED=' /etc/default/stunnel4 || echo "ENABLED=1" >> /etc/default/stunnel4
     fi
     gen_stunnel_conf
+    # El init de Debian revisa TODOS los .conf de /etc/stunnel: uno de
+    # ejemplo sin pid= tumba el servicio aunque el nuestro esté bien.
+    for f in /etc/stunnel/*.conf; do
+        [[ "$f" == "/etc/stunnel/xraypro.conf" ]] && continue
+        grep -q '^pid' "$f" 2>/dev/null || mv "$f" "$f.bak-xraypro" 2>/dev/null || true
+    done
     for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
     systemctl enable stunnel4 >/dev/null 2>&1
     systemctl restart stunnel4 2>/dev/null || true
