@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.6"
+XRAYPRO_VERSION="5.7"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1183,6 +1183,16 @@ panel_apagar() {
     apply_config
 }
 
+panel_url() {
+    local d=""
+    [[ -f "$BASE_DIR/panel_domain.txt" ]] && d="$(cat "$BASE_DIR/panel_domain.txt")"
+    if [[ -n "$d" && -f "/etc/letsencrypt/live/$d/fullchain.pem" ]]; then
+        echo "https://$d:$PANEL_PORT"
+    else
+        echo "http://$(server_address):$PANEL_PORT"
+    fi
+}
+
 panel_estado() {
     local est modo="script"
     est="$(systemctl is-active x-ui 2>/dev/null)"
@@ -1195,7 +1205,7 @@ panel_estado() {
     render_card cyan "PANEL WEB TX-UI" \
         "Estado:  $(marca_estado "$est")" \
         "Modo Xray: $modo" \
-        "URL: http://$(server_address):$PANEL_PORT" \
+        "URL: $(panel_url)" \
         "Usuario: $usuario" \
         "Contraseña: $contra" \
         "Chequeo UUID: puerto 89 (lo responde el panel en modo panel)"
@@ -1211,6 +1221,64 @@ panel_pass() {
     ok "Contraseña nueva del panel: $pass"
 }
 
+panel_https() {
+    panel_instalado || { err "Primero instala el panel (opción 1)."; return; }
+    local dominio_def dominio
+    dominio_def="$(py_get domain 2>/dev/null)"
+    read -rp "Dominio del panel [$dominio_def]: " dominio
+    dominio="${dominio:-$dominio_def}"
+    [[ -z "$dominio" ]] && { err "Escribe el dominio que apunta a esta VPS."; return; }
+    local ip_srv ip_dom
+    ip_srv="$(server_address)"
+    ip_dom="$(curl -s --max-time 6 "https://dns.google/resolve?name=$dominio&type=A" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["data"] for a in d.get("Answer",[]) if a["type"]==1), ""))' 2>/dev/null)"
+    if [[ -n "$ip_dom" && "$ip_dom" != "$ip_srv" ]]; then
+        warn "Ojo: $dominio resuelve a $ip_dom y esta VPS es $ip_srv. El certificado fallará si el dominio no apunta aquí."
+        read -rp "¿Seguir de todos modos? (s/n) [n]: " r; r="${r:-n}"
+        [[ "$r" != "s" ]] && return
+    fi
+    ssh_apt certbot
+    info "Pidiendo el certificado a Let's Encrypt (el panel y el WebSocket se pausan unos segundos)..."
+    local ws_on=0 xui_on=0
+    systemctl is-active --quiet xraypro-ws 2>/dev/null && ws_on=1
+    systemctl is-active --quiet x-ui 2>/dev/null && xui_on=1
+    systemctl stop xraypro-ws 2>/dev/null || true
+    systemctl stop x-ui 2>/dev/null || true
+    sleep 1
+    certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
+    local rc=$?
+    [[ "$ws_on" == "1" ]] && systemctl restart xraypro-ws 2>/dev/null || true
+    if [[ $rc -ne 0 || ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]]; then
+        err "No se pudo obtener el certificado. Revisa que el dominio apunte a esta VPS y que el puerto 80 esté libre."
+        [[ "$xui_on" == "1" ]] && systemctl restart x-ui 2>/dev/null || true
+        return
+    fi
+    "$PANEL_BIN" cert --cert "/etc/letsencrypt/live/$dominio/fullchain.pem" --key "/etc/letsencrypt/live/$dominio/privkey.pem" >/dev/null 2>&1
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+    cat > /etc/letsencrypt/renewal-hooks/deploy/xraypro-panel.sh <<'HOOK'
+#!/bin/bash
+systemctl restart x-ui 2>/dev/null || true
+HOOK
+    chmod +x /etc/letsencrypt/renewal-hooks/deploy/xraypro-panel.sh
+    echo "$dominio" > "$BASE_DIR/panel_domain.txt"
+    python3 - "$DATA_FILE" "$dominio" <<'PYEOF'
+import json, sys
+f, d = sys.argv[1], sys.argv[2]
+try:
+    data = json.load(open(f)); data["domain"] = d
+    json.dump(data, open(f, "w"), indent=2)
+except Exception:
+    pass
+PYEOF
+    systemctl restart x-ui 2>/dev/null || true
+    sleep 2
+    if curl -sk --max-time 5 -o /dev/null "https://127.0.0.1:$PANEL_PORT/"; then
+        ok "HTTPS activo: entra por https://$dominio:$PANEL_PORT (se renueva solo cada 60 días)."
+    else
+        warn "Certificado instalado, pero el panel no respondió en HTTPS local. Revisa el estado (opción 4)."
+    fi
+    panel_estado
+}
+
 panel_menu() {
     while true; do
         local est; est="$(systemctl is-active x-ui 2>/dev/null)"
@@ -1220,11 +1288,12 @@ panel_menu() {
             "2) Encender (modo panel: TX-UI manda en Xray)" \
             "3) Apagar (modo script: XRAYPRO manda en Xray)" \
             "4) Ver estado y credenciales" \
-            "5) Cambiar contraseña del panel"
+            "5) Cambiar contraseña del panel" \
+            "6) Activar HTTPS (certificado Let's Encrypt)"
         read -rp "Elige: " op
         case "$op" in
             1) panel_install ;; 2) panel_encender ;; 3) panel_apagar ;;
-            4) panel_estado ;; 5) panel_pass ;;
+            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
