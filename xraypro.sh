@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.11"
+XRAYPRO_VERSION="5.12"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2861,19 +2861,25 @@ gen_stunnel_conf() {
         cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
         rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
     fi
+    # Sin puertos repetidos entre secciones: Stunnel se tumba entero si
+    # dos secciones piden el mismo puerto (ej. SSH-SSL 443 y WS-SSL 443).
+    local usados=" "
     {
         echo "foreground = yes"
         echo "cert = /etc/stunnel/xraypro.pem"
         echo "client = no"
         local i=1
         for p in $(ssh_ports_get stunnel | tr ',' ' '); do
+            [[ "$usados" == *" $p "* ]] && continue
+            usados="$usados$p "
             echo "[ssh-ssl-$i]"
             echo "accept = $p"
             echo "connect = 127.0.0.1:$(ssh_svc_get openssh port)"
             i=$((i+1))
         done
         local pyd; pyd="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['services']['stunnel'].get('pydirectPort',''))" 2>/dev/null)"
-        if [[ -n "$pyd" ]]; then
+        if [[ -n "$pyd" && "$usados" != *" $pyd "* ]]; then
+            usados="$usados$pyd "
             echo "[pydirect-ssl]"
             echo "accept = $pyd"
             echo "connect = 127.0.0.1:18080"
@@ -2881,6 +2887,11 @@ gen_stunnel_conf() {
         if [[ "$(ssh_svc_get wss enabled)" == "True" ]]; then
             i=1
             for p in $(ssh_ports_get wss | tr ',' ' '); do
+                if [[ "$usados" == *" $p "* ]]; then
+                    echo "AVISO_PUERTO_REPETIDO_$p" > /tmp/xp_stunnel_aviso
+                    continue
+                fi
+                usados="$usados$p "
                 echo "[ws-ssl-$i]"
                 echo "accept = $p"
                 echo "connect = 127.0.0.1:$(ssh_svc_get ws port)"
@@ -2888,6 +2899,10 @@ gen_stunnel_conf() {
             done
         fi
     } > /etc/stunnel/xraypro.conf
+    if [[ -f /tmp/xp_stunnel_aviso ]]; then
+        warn "WS+SSL pedía un puerto ya usado por SSH-SSL; se omitió esa sección para que Stunnel arranque. Si quieres WS+SSL, dale otro puerto (ej. 8443)."
+        rm -f /tmp/xp_stunnel_aviso
+    fi
     stunnel_unit_write
     systemctl reset-failed xraypro-stunnel 2>/dev/null || true
     systemctl restart xraypro-stunnel 2>/dev/null || true
