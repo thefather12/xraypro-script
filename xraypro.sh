@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.16"
+XRAYPRO_VERSION="5.17"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1162,6 +1162,7 @@ panel_encender() {
     touch "$BASE_DIR/panel_mode"
     systemctl stop xray 2>/dev/null || true
     systemctl stop xraypro-check 2>/dev/null || true
+    systemctl disable xray xraypro-check >/dev/null 2>&1 || true
     systemctl enable x-ui >/dev/null 2>&1
     systemctl restart x-ui 2>/dev/null || true
     ssh_fw_open "$PANEL_PORT" tcp
@@ -1178,6 +1179,7 @@ panel_encender() {
 panel_apagar() {
     rm -f "$BASE_DIR/panel_mode"
     systemctl stop x-ui 2>/dev/null || true
+    systemctl enable xray xraypro-check >/dev/null 2>&1 || true
     systemctl disable x-ui >/dev/null 2>&1 || true
     ok "Modo panel apagado. El script vuelve a mandar en Xray."
     apply_config
@@ -4786,7 +4788,12 @@ OnUnitActiveSec=5min
 WantedBy=timers.target
 EOF
     systemctl daemon-reload
-    systemctl enable xray xraypro-check xraypro-expire.timer >/dev/null 2>&1
+    if [[ -f "$BASE_DIR/panel_mode" ]]; then
+        systemctl enable xraypro-expire.timer >/dev/null 2>&1
+        systemctl disable xray xraypro-check >/dev/null 2>&1 || true
+    else
+        systemctl enable xray xraypro-check xraypro-expire.timer >/dev/null 2>&1
+    fi
 }
 
 submenu_servicio() {
