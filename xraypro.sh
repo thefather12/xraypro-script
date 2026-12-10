@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.10"
+XRAYPRO_VERSION="5.11"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2835,12 +2835,13 @@ stunnel_unit_write() {
 [Unit]
 Description=XRAYPRO Stunnel (SSL -> SSH)
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/stunnel /etc/stunnel/xraypro.conf
-Restart=on-failure
-RestartSec=3
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
@@ -2888,6 +2889,7 @@ gen_stunnel_conf() {
         fi
     } > /etc/stunnel/xraypro.conf
     stunnel_unit_write
+    systemctl reset-failed xraypro-stunnel 2>/dev/null || true
     systemctl restart xraypro-stunnel 2>/dev/null || true
 }
 
