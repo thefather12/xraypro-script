@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.13"
+XRAYPRO_VERSION="5.14"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2781,7 +2781,7 @@ EOF
 
 ssh_status() {
     echo "Servicios SSH / túneles:"
-    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+    for svc in openssh dropbear stunnel sslh ws squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
         local port; port="$(ssh_svc_get "$svc" port)"
         local en; en="$(ssh_svc_get "$svc" enabled)"
         local estado="apagado"
@@ -2972,7 +2972,7 @@ stunnel_ask_redirect() {  # eco del puerto interno destino
     local wsp; wsp="$(ssh_svc_get ws port)"
     echo "Selecciona el puerto interno de redirección:" >&2
     echo "  1) SSH (OpenSSH, puerto $sshp)" >&2
-    echo "  2) Python / WebSocket (puerto $wsp) — SSL+WS" >&2
+    echo "  2) Proxy Python (puerto $wsp) — SSL+WS" >&2
     echo "  3) Otro puerto interno (Dropbear, Squid, OpenVPN...)" >&2
     local op destino=""
     read -rp "Elige [1]: " op; op="${op:-1}"
@@ -3050,13 +3050,13 @@ stunnel_add_port() {
 }
 
 stunnel_pydirect() {
-    # SSL+PyDirect estilo VPSSV: Python/WS en el 80 y Stunnel 443 -> 80
+    # SSL+PyDirect estilo VPSSV: Proxy Python en el 80 y Stunnel 443 -> 80
     if ! systemctl is-active --quiet xraypro-ws 2>/dev/null; then
         setup_ws
     fi
     local wsp; wsp="$(ssh_svc_get ws port)"
     if [[ "$wsp" != "80" ]]; then
-        warn "El proxy WS está en el puerto $wsp; el 443 redirigirá a ese puerto."
+        warn "El Proxy Python está en el puerto $wsp; el 443 redirigirá a ese puerto."
     fi
     local actuales; actuales="$(stunnel_entries | grep -v '^443:' | paste -sd, -)"
     if [[ -n "$actuales" ]]; then
@@ -3067,48 +3067,173 @@ stunnel_pydirect() {
     stunnel_apply
 }
 
-setup_wss() {
-    ssh_apt stunnel4
-    local lista; lista="$(ssh_ask_ports wss)"
-    ssh_ports_set wss "$lista"; ssh_svc_set wss enabled True
-    # WSS necesita el proxy WS corriendo
-    if ! systemctl is-active --quiet xraypro-ws 2>/dev/null; then
-        setup_ws
-    fi
-    local wsp; wsp="$(ssh_svc_get ws port)"
-    local actuales; actuales="$(stunnel_entries | paste -sd, -)"
-    local nuevas="" p
-    for p in $(echo "$lista" | tr ',' ' '); do
-        [[ "$actuales" == *"$p:"* ]] || nuevas="$nuevas,$p:$wsp"
-    done
-    stunnel_entries_set "$actuales$nuevas"
-    stunnel_apply
-    ok "WebSocket+SSL (WSS) en puertos: $lista -> WS ($wsp) -> SSH"
+write_pyproxy() {
+    cat > "$BASE_DIR/pyproxy.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""Proxy Python estilo VPSSV para XRAYPRO.
+
+Uso: pyproxy.py <puerto> <puerto_local> <codigo> <texto>
+Lee X-Real-Host (defecto 127.0.0.1:<puerto_local>), respeta X-Split y
+responde HTTP/1.1 <codigo> <texto> + segunda respuesta, luego reenvía.
+Solo acepta destinos locales (127.0.0.1/localhost).
+"""
+import socket, select, sys, threading
+
+LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+LOCAL_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 22
+CODE = sys.argv[3] if len(sys.argv) > 3 else "200"
+TEXT = sys.argv[4] if len(sys.argv) > 4 else "XRAYPRO"
+DEFAULT_HOST = f"127.0.0.1:{LOCAL_PORT}"
+RESPONSE = (f"HTTP/1.1 {CODE} {TEXT}\r\n\r\n"
+            f"HTTP/1.1 {CODE} !!!conexion exitosa!!!\r\n\r\n").encode()
+BUFLEN = 4096 * 4
+TIMEOUT = 60
+
+
+def find_header(head, header):
+    aux = head.find(header + ": ")
+    if aux == -1:
+        return ""
+    aux = head.find(":", aux)
+    head = head[aux + 2:]
+    aux = head.find("\r\n")
+    if aux == -1:
+        return ""
+    return head[:aux]
+
+
+def relay(client, target):
+    socs = [client, target]
+    count = 0
+    while True:
+        count += 1
+        recv, _, err = select.select(socs, [], socs, 3)
+        if err:
+            break
+        if recv:
+            for s in recv:
+                try:
+                    data = s.recv(BUFLEN)
+                except OSError:
+                    return
+                if not data:
+                    return
+                other = target if s is client else client
+                try:
+                    other.sendall(data)
+                except OSError:
+                    return
+                count = 0
+        if count >= TIMEOUT:
+            break
+
+
+def handle(client, addr):
+    target = None
+    try:
+        buf = client.recv(BUFLEN).decode("latin-1", "ignore")
+        host_port = find_header(buf, "X-Real-Host") or DEFAULT_HOST
+        if find_header(buf, "X-Split"):
+            client.recv(BUFLEN)
+        if not (host_port.startswith("127.0.0.1") or host_port.startswith("localhost")):
+            client.sendall(b"HTTP/1.1 403 Forbidden!\r\n\r\n")
+            return
+        host, _, port = host_port.partition(":")
+        target = socket.create_connection((host, int(port or LOCAL_PORT)), timeout=10)
+        client.sendall(RESPONSE)
+        relay(client, target)
+    except (OSError, ValueError):
+        pass
+    finally:
+        for s in (client, target):
+            if s:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                s.close()
+
+
+def main():
+    srv = socket.socket(socket.AF_INET)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", LISTEN_PORT))
+    srv.listen(200)
+    print(f"Proxy Python escuchando en {LISTEN_PORT} -> {DEFAULT_HOST}", flush=True)
+    while True:
+        c, addr = srv.accept()
+        threading.Thread(target=handle, args=(c, addr), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod +x "$BASE_DIR/pyproxy.py"
 }
 
 setup_ws() {
-    local lista; lista="$(ssh_ask_ports ws)"
-    ssh_ports_set ws "$lista"; ssh_svc_set ws enabled True
-    read -rp "Texto del banner WS [XRAYPRO]: " banner; banner="${banner:-XRAYPRO}"
-    write_ws_proxy
+    # Proxy Python estilo VPSSV: puerto escucha, puerto local, respuesta HTTP
+    local puerto=""
+    while true; do
+        read -rp "Puerto del Proxy Python [80]: " puerto
+        puerto="${puerto:-80}"
+        if ! [[ "$puerto" =~ ^[0-9]+$ ]]; then
+            err "Puerto no válido."; continue
+        fi
+        local ocupante; ocupante="$(ss -ltnp 2>/dev/null | grep ":$puerto " | head -1)"
+        if [[ -n "$ocupante" && "$ocupante" != *python* ]]; then
+            err "Ese puerto ya está en uso: $ocupante"; continue
+        fi
+        break
+    done
+    local localp=""
+    while true; do
+        read -rp "Puerto local destino (22|443|80) [$(ssh_svc_get openssh port)]: " localp
+        localp="${localp:-$(ssh_svc_get openssh port)}"
+        if [[ "$localp" =~ ^[0-9]+$ ]] && ss -ltn 2>/dev/null | grep -q ":$localp "; then
+            break
+        fi
+        err "Ese puerto local no existe o no tiene servicio escuchando."
+    done
+    local codigo texto
+    read -rp "Respuesta HTTP (101|200|300) [200]: " codigo; codigo="${codigo:-200}"
+    read -rp "Texto de estado [XRAYPRO]: " texto; texto="${texto:-XRAYPRO}"
+    ssh_ports_set ws "$puerto"; ssh_svc_set ws enabled True
+    python3 - "$DATA_FILE" "$localp" "$codigo" "$texto" <<'PY'
+import json, sys
+f, localp, codigo, texto = sys.argv[1:5]
+d = json.load(open(f)); s = d["ssh"]["services"]["ws"]
+s["localPort"] = int(localp); s["httpCode"] = codigo; s["httpText"] = texto
+json.dump(d, open(f, "w"), indent=2)
+PY
+    write_pyproxy
     cat > /etc/systemd/system/xraypro-ws.service <<EOF
 [Unit]
-Description=XRAYPRO WebSocket -> SSH
+Description=XRAYPRO Proxy Python
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 User=root
-ExecStart=/usr/bin/python3 $BASE_DIR/ws_proxy.py $lista 127.0.0.1 $(ssh_svc_get openssh port) "$banner"
-Restart=on-failure
+ExecStart=/usr/bin/python3 $BASE_DIR/pyproxy.py $puerto $localp $codigo "$texto"
+Restart=always
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable xraypro-ws >/dev/null 2>&1
+    systemctl reset-failed xraypro-ws 2>/dev/null || true
     systemctl restart xraypro-ws 2>/dev/null || true
-    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
-    ok "WebSocket en puertos: $lista -> SSH"
+    ssh_fw_open "$puerto" tcp
+    sleep 1
+    if systemctl is-active --quiet xraypro-ws; then
+        ok "Proxy Python activo: $puerto -> 127.0.0.1:$localp (respuesta $codigo $texto)"
+    else
+        err "El Proxy Python no arrancó. Registro:"
+        journalctl -u xraypro-ws -n 8 --no-pager 2>/dev/null | tail -8
+    fi
 }
 
 setup_sslh() {
@@ -3295,7 +3420,7 @@ ssh_proto_setup() {
         openssh) setup_openssh ;; dropbear) setup_dropbear ;;
         stunnel) setup_stunnel ;; sslh) setup_sslh ;;
         ws) setup_ws ;; udpgw) setup_udpgw ;;
-        slowdns) setup_slowdns ;; bhttp) setup_bhttp ;; wss) setup_wss ;;
+        slowdns) setup_slowdns ;; bhttp) setup_bhttp ;;
         squid) setup_squid ;; openvpn) setup_openvpn ;;
         udpcustom) setup_udpcustom ;; hysteria) setup_hysteria ;;
         py_simple) pyproxy_setup py_simple simple ;;
@@ -3309,7 +3434,7 @@ ssh_proto_setup() {
 
 render_ssh_menu() {
     local estados=""
-    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+    for svc in openssh dropbear stunnel sslh ws squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
         estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
     done
     python3 - "$DATA_FILE" "$estados" <<'PY'
@@ -3343,7 +3468,7 @@ bottom(GREEN)
 top(YELLOW, "PROTOCOLOS DE CONEXIÓN")
 nombres = [("openssh", "OpenSSH"), ("dropbear", "Dropbear"),
            ("stunnel", "Stunnel (SSL)"), ("sslh", "SSLH multiplexor"),
-           ("ws", "WebSocket"), ("wss", "WebSocket+SSL"),
+           ("ws", "Proxy Python"),
            ("squid", "Squid proxy"), ("openvpn", "OpenVPN"),
            ("udpgw", "UDPGW"), ("slowdns", "SlowDNS"), ("bhttp", "BHTTP"),
            ("udpcustom", "UDP-Custom"), ("hysteria", "UDP-Hysteria")]
@@ -3352,7 +3477,7 @@ for i, (clave, nombre) in enumerate(nombres, 11):
     marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
     puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
     line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
-line(YELLOW, "24) Proxies Python (SIMPLE/DIRECT/GET...)")
+
 bottom(YELLOW)
 print("  0) Volver al menú principal")
 PY
@@ -3441,16 +3566,14 @@ ssh_menu() {
             12) ssh_proto_menu dropbear "Dropbear" ;;
             13) ssh_proto_menu stunnel "Stunnel (SSL)" ;;
             14) ssh_proto_menu sslh "SSLH multiplexor" ;;
-            15) ssh_proto_menu ws "WebSocket" ;;
-            16) ssh_proto_menu wss "WebSocket+SSL (WSS)" ;;
-            17) ssh_proto_menu squid "Squid proxy" ;;
-            18) ssh_proto_menu openvpn "OpenVPN" ;;
-            19) ssh_proto_menu udpgw "UDPGW" ;;
-            20) ssh_proto_menu slowdns "SlowDNS" ;;
-            21) ssh_proto_menu bhttp "BHTTP" ;;
-            22) ssh_proto_menu udpcustom "UDP-Custom" ;;
-            23) ssh_proto_menu hysteria "UDP-Hysteria" ;;
-            24) pyproxy_menu ;;
+            15) ssh_proto_menu ws "Proxy Python" ;;
+            16) ssh_proto_menu squid "Squid proxy" ;;
+            17) ssh_proto_menu openvpn "OpenVPN" ;;
+            18) ssh_proto_menu udpgw "UDPGW" ;;
+            19) ssh_proto_menu slowdns "SlowDNS" ;;
+            20) ssh_proto_menu bhttp "BHTTP" ;;
+            21) ssh_proto_menu udpcustom "UDP-Custom" ;;
+            22) ssh_proto_menu hysteria "UDP-Hysteria" ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -3950,7 +4073,7 @@ monitor_protocolos() {
     while true; do
         clear
         local lineas=()
-        for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+        for svc in openssh dropbear stunnel sslh ws squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
             local unit estado puertos nombre
             unit="$(ssh_proto_unit "$svc")"
             estado="$(systemctl is-active "$unit" 2>/dev/null)"
@@ -3958,7 +4081,7 @@ monitor_protocolos() {
             case "$svc" in
                 openssh) nombre="OpenSSH" ;; dropbear) nombre="Dropbear" ;;
                 stunnel) nombre="Stunnel" ;; sslh) nombre="SSLH" ;;
-                ws) nombre="WebSocket" ;; wss) nombre="WebSocket+SSL" ;;
+                ws) nombre="Proxy Python" ;;
                 squid) nombre="Squid" ;; openvpn) nombre="OpenVPN" ;;
                 udpgw) nombre="UDPGW" ;; slowdns) nombre="SlowDNS" ;;
                 bhttp) nombre="BHTTP" ;; udpcustom) nombre="UDP-Custom" ;;
