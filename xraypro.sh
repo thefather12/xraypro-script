@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.12"
+XRAYPRO_VERSION="5.13"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2851,6 +2851,41 @@ UNIT
     systemctl enable xraypro-stunnel >/dev/null 2>&1 || true
 }
 
+stunnel_entries() {  # eco "accept:connect" por línea (migra puertos viejos)
+    python3 - "$DATA_FILE" "$(ssh_svc_get openssh port)" <<'PY'
+import json, sys
+f, sshport = sys.argv[1], sys.argv[2]
+d = json.load(open(f)); s = d["ssh"]["services"]["stunnel"]
+ents = s.get("entries")
+if not ents:
+    ents = [{"accept": int(p), "connect": int(sshport)} for p in s.get("ports", [s.get("port", 443)])]
+    pyd = s.get("pydirectPort")
+    if pyd:
+        ents.append({"accept": int(pyd), "connect": 18080})
+    s["entries"] = ents
+    json.dump(d, open(f, "w"), indent=2)
+for e in ents:
+    print(f"{e['accept']}:{e['connect']}")
+PY
+}
+
+stunnel_entries_set() {  # "443:22,8443:80"
+    python3 - "$DATA_FILE" "$1" <<'PY'
+import json, sys
+f, lista = sys.argv[1], sys.argv[2]
+ents = []
+for par in lista.split(","):
+    a, _, c = par.partition(":")
+    if a.isdigit() and c.isdigit():
+        ents.append({"accept": int(a), "connect": int(c)})
+d = json.load(open(f)); s = d["ssh"]["services"]["stunnel"]
+s["entries"] = ents
+s["ports"] = [e["accept"] for e in ents]
+s["port"] = ents[0]["accept"] if ents else 0
+json.dump(d, open(f, "w"), indent=2)
+PY
+}
+
 gen_stunnel_conf() {
     mkdir -p /etc/stunnel
     # Certificado válido o regenerar: uno corrupto tumba Stunnel al
@@ -2861,48 +2896,23 @@ gen_stunnel_conf() {
         cat /tmp/xp_cert.pem /tmp/xp_key.pem > /etc/stunnel/xraypro.pem
         rm -f /tmp/xp_key.pem /tmp/xp_cert.pem
     fi
-    # Sin puertos repetidos entre secciones: Stunnel se tumba entero si
-    # dos secciones piden el mismo puerto (ej. SSH-SSL 443 y WS-SSL 443).
-    local usados=" "
+    # Una sección por entrada SSL (accept -> connect), sin puertos
+    # repetidos: Stunnel se tumba entero si dos secciones piden el mismo.
+    local usados=" " i=1 par a c
     {
         echo "foreground = yes"
         echo "cert = /etc/stunnel/xraypro.pem"
         echo "client = no"
-        local i=1
-        for p in $(ssh_ports_get stunnel | tr ',' ' '); do
-            [[ "$usados" == *" $p "* ]] && continue
-            usados="$usados$p "
-            echo "[ssh-ssl-$i]"
-            echo "accept = $p"
-            echo "connect = 127.0.0.1:$(ssh_svc_get openssh port)"
+        for par in $(stunnel_entries); do
+            a="${par%%:*}"; c="${par##*:}"
+            [[ "$usados" == *" $a "* ]] && continue
+            usados="$usados$a "
+            echo "[SSL-$i]"
+            echo "accept = $a"
+            echo "connect = 127.0.0.1:$c"
             i=$((i+1))
         done
-        local pyd; pyd="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['services']['stunnel'].get('pydirectPort',''))" 2>/dev/null)"
-        if [[ -n "$pyd" && "$usados" != *" $pyd "* ]]; then
-            usados="$usados$pyd "
-            echo "[pydirect-ssl]"
-            echo "accept = $pyd"
-            echo "connect = 127.0.0.1:18080"
-        fi
-        if [[ "$(ssh_svc_get wss enabled)" == "True" ]]; then
-            i=1
-            for p in $(ssh_ports_get wss | tr ',' ' '); do
-                if [[ "$usados" == *" $p "* ]]; then
-                    echo "AVISO_PUERTO_REPETIDO_$p" > /tmp/xp_stunnel_aviso
-                    continue
-                fi
-                usados="$usados$p "
-                echo "[ws-ssl-$i]"
-                echo "accept = $p"
-                echo "connect = 127.0.0.1:$(ssh_svc_get ws port)"
-                i=$((i+1))
-            done
-        fi
     } > /etc/stunnel/xraypro.conf
-    if [[ -f /tmp/xp_stunnel_aviso ]]; then
-        warn "WS+SSL pedía un puerto ya usado por SSH-SSL; se omitió esa sección para que Stunnel arranque. Si quieres WS+SSL, dale otro puerto (ej. 8443)."
-        rm -f /tmp/xp_stunnel_aviso
-    fi
     stunnel_unit_write
     systemctl reset-failed xraypro-stunnel 2>/dev/null || true
     systemctl restart xraypro-stunnel 2>/dev/null || true
@@ -2957,44 +2967,104 @@ EOF
     ok "Dropbear en puertos: $lista"
 }
 
-setup_stunnel() {
-    ssh_apt stunnel4
-    local lista; lista="$(ssh_ask_ports stunnel)"
-    ssh_ports_set stunnel "$lista"; ssh_svc_set stunnel enabled True
-    # El servicio stunnel4 de Debian (si quedó activo de una instalación
-    # anterior) se queda con el puerto y el nuestro no puede arrancar:
-    # se apaga y se desactiva antes de levantar el de XRAYPRO.
+stunnel_ask_redirect() {  # eco del puerto interno destino
+    local sshp; sshp="$(ssh_svc_get openssh port)"
+    local wsp; wsp="$(ssh_svc_get ws port)"
+    echo "Selecciona el puerto interno de redirección:" >&2
+    echo "  1) SSH (OpenSSH, puerto $sshp)" >&2
+    echo "  2) Python / WebSocket (puerto $wsp) — SSL+WS" >&2
+    echo "  3) Otro puerto interno (Dropbear, Squid, OpenVPN...)" >&2
+    local op destino=""
+    read -rp "Elige [1]: " op; op="${op:-1}"
+    case "$op" in
+        1) destino="$sshp" ;;
+        2) destino="$wsp" ;;
+        3)
+            while true; do
+                read -rp "Puerto interno: " destino
+                if [[ "$destino" =~ ^[0-9]+$ ]] && ss -ltn 2>/dev/null | grep -q ":$destino "; then
+                    break
+                fi
+                err "Puerto no válido o sin servicio escuchando." >&2
+            done
+            ;;
+        *) destino="$sshp" ;;
+    esac
+    echo "$destino"
+}
+
+stunnel_ask_sslport() {  # eco del puerto SSL (libre o ya nuestro)
+    local puerto=""
+    while true; do
+        read -rp "Puerto SSL (el que escucha Stunnel) [443]: " puerto
+        puerto="${puerto:-443}"
+        if ! [[ "$puerto" =~ ^[0-9]+$ ]]; then
+            err "Puerto no válido." >&2; continue
+        fi
+        local ocupante; ocupante="$(ss -ltnp 2>/dev/null | grep ":$puerto " | head -1)"
+        if [[ -n "$ocupante" && "$ocupante" != *stunnel* ]]; then
+            err "Ese puerto ya está en uso: $ocupante" >&2; continue
+        fi
+        break
+    done
+    echo "$puerto"
+}
+
+stunnel_apply() {  # aplica entradas, abre firewall y reporta
+    ssh_svc_set stunnel enabled True
     systemctl disable --now stunnel4 2>/dev/null || true
     systemctl disable --now stunnel 2>/dev/null || true
-    systemctl stop xraypro-stunnel 2>/dev/null || true
-    sleep 1
-    for p in $(echo "$lista" | tr ',' ' '); do
-        local pid_ocupante
-        pid_ocupante="$(ss -tlnp 2>/dev/null | grep ":$p " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
-        if [[ -n "$pid_ocupante" ]]; then
-            local proc; proc="$(cat /proc/$pid_ocupante/comm 2>/dev/null)"
-            if [[ "$proc" == "stunnel4" || "$proc" == "stunnel" ]]; then
-                kill "$pid_ocupante" 2>/dev/null || true
-                sleep 1
-            fi
-        fi
-    done
     gen_stunnel_conf
-    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    local par
+    for par in $(stunnel_entries); do ssh_fw_open "${par%%:*}" tcp; done
     sleep 1
     if systemctl is-active --quiet xraypro-stunnel; then
-        ok "Stunnel (SSL) en puertos: $lista -> SSH"
-    else
-        err "Stunnel no arrancó. Motivo probable: el puerto ya está en uso."
-        for p in $(echo "$lista" | tr ',' ' '); do
-            local ocupante
-            ocupante="$(ss -tlnp 2>/dev/null | grep ":$p " | head -1)"
-            [[ -n "$ocupante" ]] && echo "  Puerto $p ocupado por: $ocupante"
+        ok "Stunnel (SSL) activo:"
+        for par in $(stunnel_entries); do
+            echo "   ${par%%:*} -> 127.0.0.1:${par##*:}"
         done
-        echo "  Registro del servicio:"
+    else
+        err "Stunnel no arrancó. Registro del servicio:"
         journalctl -u xraypro-stunnel -n 30 --no-pager 2>/dev/null | grep -iE "error|fail|bind|cert|cannot|invalid" | tail -8
         journalctl -u xraypro-stunnel -n 6 --no-pager 2>/dev/null | tail -6
     fi
+}
+
+setup_stunnel() {
+    ssh_apt stunnel4
+    local destino sslport
+    destino="$(stunnel_ask_redirect)"
+    sslport="$(stunnel_ask_sslport)"
+    stunnel_entries_set "$sslport:$destino"
+    stunnel_apply
+}
+
+stunnel_add_port() {
+    ssh_apt stunnel4
+    local destino sslport actuales
+    destino="$(stunnel_ask_redirect)"
+    sslport="$(stunnel_ask_sslport)"
+    actuales="$(stunnel_entries | paste -sd, -)"
+    stunnel_entries_set "$actuales,$sslport:$destino"
+    stunnel_apply
+}
+
+stunnel_pydirect() {
+    # SSL+PyDirect estilo VPSSV: Python/WS en el 80 y Stunnel 443 -> 80
+    if ! systemctl is-active --quiet xraypro-ws 2>/dev/null; then
+        setup_ws
+    fi
+    local wsp; wsp="$(ssh_svc_get ws port)"
+    if [[ "$wsp" != "80" ]]; then
+        warn "El proxy WS está en el puerto $wsp; el 443 redirigirá a ese puerto."
+    fi
+    local actuales; actuales="$(stunnel_entries | grep -v '^443:' | paste -sd, -)"
+    if [[ -n "$actuales" ]]; then
+        stunnel_entries_set "$actuales,443:$wsp"
+    else
+        stunnel_entries_set "443:$wsp"
+    fi
+    stunnel_apply
 }
 
 setup_wss() {
@@ -3005,9 +3075,15 @@ setup_wss() {
     if ! systemctl is-active --quiet xraypro-ws 2>/dev/null; then
         setup_ws
     fi
-    gen_stunnel_conf
-    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
-    ok "WebSocket+SSL (WSS) en puertos: $lista -> WS -> SSH"
+    local wsp; wsp="$(ssh_svc_get ws port)"
+    local actuales; actuales="$(stunnel_entries | paste -sd, -)"
+    local nuevas="" p
+    for p in $(echo "$lista" | tr ',' ' '); do
+        [[ "$actuales" == *"$p:"* ]] || nuevas="$nuevas,$p:$wsp"
+    done
+    stunnel_entries_set "$actuales$nuevas"
+    stunnel_apply
+    ok "WebSocket+SSL (WSS) en puertos: $lista -> WS ($wsp) -> SSH"
 }
 
 setup_ws() {
@@ -3331,6 +3407,9 @@ for o in ["1) Configurar / instalar", "2) Editar puertos", "3) Encender",
     print(f"{CYAN}│{OFF}  {WHITE}{o}{OFF}")
 if clave == "openvpn":
     print(f"{CYAN}│{OFF}  {WHITE}6) Generar cliente .ovpn{OFF}")
+if clave == "stunnel":
+    print(f"{CYAN}│{OFF}  {WHITE}6) Agregar puerto SSL{OFF}")
+    print(f"{CYAN}│{OFF}  {WHITE}7) SSL+PyDirect (443 -> Python/WS){OFF}")
 print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
 print(f"  {WHITE}0) Volver{OFF}")
 PYEOF
@@ -3341,7 +3420,8 @@ PYEOF
             3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
             4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
             5) ssh_proto_estado "$clave" "$nombre" "$unit" ;;
-            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente ;;
+            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && stunnel_add_port ;;
+            7) [[ "$clave" == "stunnel" ]] && stunnel_pydirect ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
