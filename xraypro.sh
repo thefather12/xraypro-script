@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.9"
+XRAYPRO_VERSION="5.10"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1186,10 +1186,12 @@ panel_apagar() {
 panel_url() {
     local d=""
     [[ -f "$BASE_DIR/panel_domain.txt" ]] && d="$(cat "$BASE_DIR/panel_domain.txt")"
+    local ruta=""
+    [[ -f "$BASE_DIR/panel_path.txt" ]] && ruta="$(cat "$BASE_DIR/panel_path.txt")"
     if [[ -n "$d" && -f "/etc/letsencrypt/live/$d/fullchain.pem" ]]; then
-        echo "https://$d:$PANEL_PORT"
+        echo "https://$d:$PANEL_PORT$ruta"
     else
-        echo "http://$(server_address):$PANEL_PORT"
+        echo "http://$(server_address):$PANEL_PORT$ruta"
     fi
 }
 
@@ -1301,6 +1303,18 @@ PYEOF
     panel_estado
 }
 
+panel_ruta() {
+    panel_instalado || { err "Primero instala el panel (opción 1)."; return; }
+    local ruta; ruta="/tx-$(tr -dc 'a-z0-9' < /dev/urandom | head -c 10)/"
+    "$PANEL_BIN" setting -webBasePath "$ruta" >/dev/null 2>&1
+    echo "$ruta" > "$BASE_DIR/panel_path.txt"
+    systemctl restart x-ui 2>/dev/null || true
+    sleep 2
+    ok "Ruta secreta aplicada. La nueva dirección del panel es:"
+    echo "   $(panel_url)"
+    warn "Guarda esa dirección: sin la ruta secreta el panel no abre."
+}
+
 panel_menu() {
     while true; do
         local est; est="$(systemctl is-active x-ui 2>/dev/null)"
@@ -1311,11 +1325,12 @@ panel_menu() {
             "3) Apagar (modo script: XRAYPRO manda en Xray)" \
             "4) Ver estado y credenciales" \
             "5) Cambiar contraseña del panel" \
-            "6) Activar HTTPS (certificado Let's Encrypt)"
+            "6) Activar HTTPS (certificado Let's Encrypt)" \
+            "7) Ruta secreta del panel (quita la alerta de seguridad)"
         read -rp "Elige: " op
         case "$op" in
             1) panel_install ;; 2) panel_encender ;; 3) panel_apagar ;;
-            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;;
+            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;; 7) panel_ruta ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
