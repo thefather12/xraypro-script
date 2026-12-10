@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.17"
+XRAYPRO_VERSION="5.18"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -222,7 +222,11 @@ Restart=on-failure
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable xraypro-check >/dev/null 2>&1
+    if [[ -f "$BASE_DIR/panel_mode" ]]; then
+        systemctl disable xraypro-check >/dev/null 2>&1 || true
+    else
+        systemctl enable xraypro-check >/dev/null 2>&1
+    fi
 }
 
 write_bot() {
@@ -1365,7 +1369,11 @@ menu() {
 svc_status() {
     local est_xray est_check puerto ip
     est_xray="$(systemctl is-active xray 2>/dev/null)"
-    est_check="$(systemctl is-active xraypro-check 2>/dev/null)"
+    if panel_mode_on; then
+        est_check="$(systemctl is-active x-ui 2>/dev/null)"
+    else
+        est_check="$(systemctl is-active xraypro-check 2>/dev/null)"
+    fi
     puerto="$(py_get checkPort)"
     ip="$(curl -s -4 --max-time 3 https://api.ipify.org || echo '?')"
     render_card cyan "ESTADO DEL SERVICIO" \
@@ -1378,12 +1386,20 @@ svc_status() {
         local quien
         quien="$(ss -ltnp 2>/dev/null | grep ":$puerto " | head -1)"
         [[ -n "$quien" ]] && warn "El puerto de chequeo lo ocupa otro proceso: $quien"
-        warn "Si es el panel viejo (x-ui), apágalo: systemctl stop x-ui && systemctl disable x-ui"
-        warn "Luego: systemctl restart xraypro-check"
+        if panel_mode_on; then
+            warn "Modo panel: el chequeo lo responde TX-UI; reinícialo con: systemctl restart x-ui"
+        else
+            warn "Si es el panel viejo (x-ui), apágalo: systemctl stop x-ui && systemctl disable x-ui"
+            warn "Luego: systemctl restart xraypro-check"
+        fi
     fi
 }
 
 change_check_port() {
+    if panel_mode_on; then
+        warn "Modo panel activo: el puerto de chequeo lo manda el panel TX-UI (ajuste turboUuidPort), no el script."
+        return
+    fi
     read -rp "Nuevo puerto de chequeo UUID [89]: " p; p="${p:-89}"
     python3 - "$DATA_FILE" "$p" <<'PY'
 import json, sys
