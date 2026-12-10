@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.14"
+XRAYPRO_VERSION="5.15"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1619,143 +1619,148 @@ PYEOF
 write_pyproxy() {
     cat > "$BASE_DIR/pyproxy.py" <<'PYEOF'
 #!/usr/bin/env python3
-# Proxies Python de XRAYPRO (lógica VPS-SV, Python 3):
-#  simple   -> proxy HTTP público (CONNECT y GET)
-#  secured  -> proxy HTTP solo hacia el SSH local
-#  direct   -> responde 200 y puentea a SSH (payload directo)
-#  openvpn  -> responde 200 y puentea a OpenVPN (TCP)
-#  get      -> proxy HTTP con contraseña (GETTUNEL)
-#  bypass   -> TCP bypass: destino desde X-Real-Host/Host
-# Uso: pyproxy.py <modo> <puertos> <banner> <ssh_port> <extra>
-import base64, socket, sys, threading
+"""Proxy Python estilo VPSSV actualizado para XRAYPRO.
 
-MODO = sys.argv[1] if len(sys.argv) > 1 else "direct"
-PUERTOS = [int(p) for p in (sys.argv[2] if len(sys.argv) > 2 else "8080").split(",") if p.strip()]
-BANNER = sys.argv[3] if len(sys.argv) > 3 else "XRAYPRO"
-SSH_PORT = int(sys.argv[4]) if len(sys.argv) > 4 else 22
-EXTRA = sys.argv[5] if len(sys.argv) > 5 else ""
+Uso: pyproxy.py <puerto> <puerto_local> <codigo> <texto>
 
-def puente(a, b):
-    def copia(x, y):
-        try:
-            while True:
-                d = x.recv(65535)
-                if not d:
-                    break
-                y.sendall(d)
-        except OSError:
-            pass
-        try:
-            y.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-    threading.Thread(target=copia, args=(a, b), daemon=True).start()
-    copia(b, a)
+Métodos soportados:
+- Payload HTTP con X-Real-Host (defecto 127.0.0.1:<puerto_local>) y X-Split.
+- WebSocket directo: GET con Upgrade: websocket; tras responder reenvía
+  el flujo crudo (SSH) sin perder bytes que vengan pegados al payload.
+- HTTP CONNECT host:puerto.
+- Payload partido en varios segmentos (lee hasta el fin de cabeceras).
+Solo acepta destinos locales (127.0.0.1/localhost).
+"""
+import socket, select, sys, threading
 
-def conectar(host, puerto):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(10)
-    s.connect((host, int(puerto)))
-    s.settimeout(None)
-    return s
+LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+LOCAL_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 22
+CODE = sys.argv[3] if len(sys.argv) > 3 else "200"
+TEXT = sys.argv[4] if len(sys.argv) > 4 else "XRAYPRO"
+DEFAULT_HOST = f"127.0.0.1:{LOCAL_PORT}"
+RESPONSE = (f"HTTP/1.1 {CODE} {TEXT}\r\n\r\n"
+            f"HTTP/1.1 {CODE} !!!conexion exitosa!!!\r\n\r\n").encode()
+WS_RESPONSE = (f"HTTP/1.1 101 Switching Protocols\r\n"
+               f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").encode()
+BUFLEN = 4096 * 4
+TIMEOUT = 60
 
-def leer_cabecera(c):
-    datos = b""
-    c.settimeout(10)
-    while b"\r\n\r\n" not in datos and len(datos) < 16384:
-        trozo = c.recv(4096)
-        if not trozo:
+
+def find_header(head, header):
+    aux = head.find(header + ": ")
+    if aux == -1:
+        return ""
+    aux = head.find(":", aux)
+    head = head[aux + 2:]
+    aux = head.find("\r\n")
+    if aux == -1:
+        return ""
+    return head[:aux]
+
+
+def read_headers(client):
+    """Lee hasta el fin de cabeceras; devuelve (cabeceras, bytes sobrantes)."""
+    data = b""
+    client.settimeout(10)
+    while b"\r\n\r\n" not in data and len(data) < 65536:
+        chunk = client.recv(BUFLEN)
+        if not chunk:
             break
-        datos += trozo
-    c.settimeout(None)
-    return datos
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return head.decode("latin-1", "ignore"), rest
 
-def destino_de(datos, defecto_host="127.0.0.1", defecto_puerto=None):
-    texto = datos.decode("iso-8859-1", "ignore")
-    for linea in texto.split("\r\n"):
-        bajo = linea.lower()
-        if bajo.startswith("x-real-host:"):
-            v = linea.split(":", 1)[1].strip()
-            if ":" in v:
-                h, p = v.rsplit(":", 1)
-                return h, int(p)
-            return v, defecto_puerto or SSH_PORT
-    primera = texto.split("\r\n")[0]
-    partes = primera.split()
-    if len(partes) >= 2 and partes[0].upper() == "CONNECT" and ":" in partes[1]:
-        h, p = partes[1].rsplit(":", 1)
-        return h, int(p)
-    for linea in texto.split("\r\n"):
-        if linea.lower().startswith("host:"):
-            v = linea.split(":", 1)[1].strip()
-            if ":" in v:
-                h, p = v.rsplit(":", 1)
-                return h, int(p)
-            return v, defecto_puerto or SSH_PORT
-    return defecto_host, defecto_puerto or SSH_PORT
 
-def atiende(c):
-    try:
-        datos = leer_cabecera(c)
-        if not datos:
-            c.close(); return
-        texto = datos.decode("iso-8859-1", "ignore")
-        primera = texto.split("\r\n")[0]
-        metodo = primera.split()[0].upper() if primera.split() else ""
-        if MODO == "direct":
-            c.sendall(f"HTTP/1.1 200 {BANNER}\r\nContent-length: 0\r\n\r\n".encode())
-            destino = conectar("127.0.0.1", SSH_PORT)
-            puente(c, destino)
-        elif MODO == "openvpn":
-            c.sendall(f"HTTP/1.1 200 {BANNER}\r\nContent-length: 0\r\n\r\n".encode())
-            destino = conectar("127.0.0.1", int(EXTRA or 1194))
-            puente(c, destino)
-        elif MODO == "bypass":
-            host, puerto = destino_de(datos)
-            c.sendall(f"HTTP/1.1 200 {BANNER}\r\nContent-length: 0\r\n\r\n".encode())
-            destino = conectar(host, puerto)
-            puente(c, destino)
-        elif MODO in ("simple", "secured", "get"):
-            if MODO == "get":
-                ok = False
-                for linea in texto.split("\r\n"):
-                    if linea.lower().startswith("proxy-authorization:"):
-                        try:
-                            cred = base64.b64decode(linea.split(":", 1)[1].strip().split()[1]).decode()
-                            ok = cred.split(":", 1)[-1] == EXTRA
-                        except Exception:
-                            ok = False
-                if not ok:
-                    c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"XRAYPRO\"\r\nContent-length: 0\r\n\r\n")
-                    c.close(); return
-            host, puerto = destino_de(datos)
-            if MODO == "secured" and host not in ("127.0.0.1", "localhost"):
-                c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-length: 0\r\n\r\n")
-                c.close(); return
-            destino = conectar(host, puerto)
-            if metodo == "CONNECT":
-                c.sendall(f"HTTP/1.1 200 {BANNER}\r\n\r\n".encode())
-            else:
-                destino.sendall(datos)
-            puente(c, destino)
-    except Exception:
-        try:
-            c.close()
-        except OSError:
-            pass
+def target_from(head):
+    """Destino según el método: CONNECT, X-Real-Host o el defecto."""
+    first = head.split("\r\n", 1)[0]
+    parts = first.split()
+    if len(parts) >= 2 and parts[0].upper() == "CONNECT":
+        return parts[1]
+    host_port = find_header(head, "X-Real-Host")
+    if host_port:
+        return host_port
+    if len(parts) >= 2 and "://" in parts[1]:
+        url = parts[1].split("://", 1)[1]
+        hostport = url.split("/", 1)[0]
+        if ":" in hostport:
+            return hostport
+    return DEFAULT_HOST
 
-def escucha(puerto):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", puerto))
-    s.listen(128)
+
+def relay(client, target):
+    socs = [client, target]
+    count = 0
     while True:
-        c, _ = s.accept()
-        threading.Thread(target=atiende, args=(c,), daemon=True).start()
+        count += 1
+        recv, _, err = select.select(socs, [], socs, 3)
+        if err:
+            break
+        if recv:
+            for s in recv:
+                try:
+                    data = s.recv(BUFLEN)
+                except OSError:
+                    return
+                if not data:
+                    return
+                other = target if s is client else client
+                try:
+                    other.sendall(data)
+                except OSError:
+                    return
+                count = 0
+        if count >= TIMEOUT:
+            break
 
-for p in PUERTOS:
-    threading.Thread(target=escucha, args=(p,), daemon=True).start()
-threading.Event().wait()
+
+def handle(client, addr):
+    target = None
+    try:
+        head, rest = read_headers(client)
+        if find_header(head, "X-Split"):
+            more = client.recv(BUFLEN)
+            rest = more + rest if more else rest
+        host_port = target_from(head)
+        if not (host_port.startswith("127.0.0.1") or host_port.startswith("localhost")):
+            client.sendall(b"HTTP/1.1 403 Forbidden!\r\n\r\n")
+            return
+        host, _, port = host_port.partition(":")
+        target = socket.create_connection((host, int(port or LOCAL_PORT)), timeout=10)
+        client.settimeout(None)
+        if "upgrade: websocket" in head.lower():
+            client.sendall(WS_RESPONSE)
+        else:
+            client.sendall(RESPONSE)
+        if rest:
+            target.sendall(rest)
+        relay(client, target)
+    except (OSError, ValueError):
+        pass
+    finally:
+        for s in (client, target):
+            if s:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                s.close()
+
+
+def main():
+    srv = socket.socket(socket.AF_INET)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", LISTEN_PORT))
+    srv.listen(200)
+    print(f"Proxy Python escuchando en {LISTEN_PORT} -> {DEFAULT_HOST}", flush=True)
+    while True:
+        c, addr = srv.accept()
+        threading.Thread(target=handle, args=(c, addr), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
 PYEOF
     chmod 755 "$BASE_DIR/pyproxy.py"
 }
