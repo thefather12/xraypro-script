@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.20"
+XRAYPRO_VERSION="5.21"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2451,14 +2451,20 @@ class HCRServer:
         self.per_ip = {}
 
     def serve_forever(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(self.listen_addr)
-        srv.listen(128)
+        addrs = self.listen_addr if isinstance(self.listen_addr, list) else [self.listen_addr]
         threading.Thread(target=self._reaper, daemon=True).start()
-        print(f"HCR escuchando en {self.listen_addr[0]}:{self.listen_addr[1]}"
-              f" -> destino {self.target_addr[0]}:{self.target_addr[1]}",
-              flush=True)
+        srvs = []
+        for a in addrs:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(a); srv.listen(128); srvs.append(srv)
+            print(f"HCR escuchando en {a[0]}:{a[1]} -> destino "
+                  f"{self.target_addr[0]}:{self.target_addr[1]}", flush=True)
+        for srv in srvs[1:]:
+            threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
+        self._accept_loop(srvs[0])
+
+    def _accept_loop(self, srv):
         while True:
             conn, addr = srv.accept()
             threading.Thread(target=self._handle_conn, args=(conn, addr),
@@ -2581,7 +2587,8 @@ def main():
     parser.add_argument("--target", default="127.0.0.1:22",
                         help="destino TCP de cada sesión (SSH local)")
     args = parser.parse_args()
-    listen = parse_addr(args.listen, 8080)
+    listen = [parse_addr(x.strip(), 8080) if ":" in x else ("0.0.0.0", int(x))
+              for x in args.listen.split(",") if x.strip()]
     target = parse_addr(args.target, 22)
     HCRServer(listen, target).serve_forever()
 
@@ -3164,9 +3171,9 @@ EOF
 }
 
 setup_hcr() {
-    read -rp "Puerto HCR [$(ssh_svc_get hcr port)]: " port; port="${port:-$(ssh_svc_get hcr port)}"
+    read -rp "Puertos HCR separados por coma [$(ssh_ports_get hcr)]: " port; port="${port:-$(ssh_ports_get hcr)}"
     port="${port:-8080}"
-    ssh_svc_set hcr port "$port"; ssh_svc_set hcr enabled True
+    ssh_ports_set hcr "$port"; port="$(ssh_ports_get hcr)"; ssh_svc_set hcr enabled True
     write_hcr_server
     cat > /etc/systemd/system/xraypro-hcr.service <<EOF
 [Unit]
@@ -3175,7 +3182,7 @@ After=network.target
 
 [Service]
 User=root
-ExecStart=/usr/bin/python3 $BASE_DIR/hcr_server.py --listen 0.0.0.0:$port --target 127.0.0.1:$(ssh_svc_get openssh port)
+ExecStart=/usr/bin/python3 $BASE_DIR/hcr_server.py --listen $port --target 127.0.0.1:$(ssh_svc_get openssh port)
 Restart=on-failure
 
 [Install]
@@ -3184,7 +3191,7 @@ EOF
     systemctl daemon-reload
     systemctl enable xraypro-hcr >/dev/null 2>&1
     systemctl restart xraypro-hcr 2>/dev/null || true
-    ssh_fw_open "$port" tcp
+    local _p; for _p in ${port//,/ }; do ssh_fw_open "$_p" tcp; done
     sleep 1
     local estado; estado="$(systemctl is-active xraypro-hcr 2>/dev/null)"
     render_card cyan "HCR CONFIGURADO · DATOS PARA EL GEN" \
