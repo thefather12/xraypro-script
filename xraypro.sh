@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.22"
+XRAYPRO_VERSION="5.23"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -4402,6 +4402,27 @@ EOF
 
 # ---------- herramientas ----------
 
+tool_root() {
+    local p1 p2
+    echo "Esto pone contraseña a root y habilita entrar directo como root por SSH."
+    read -rsp "Nueva contraseña de root: " p1; echo
+    read -rsp "Repite la contraseña: " p2; echo
+    if [[ -z "$p1" || "$p1" != "$p2" ]]; then err "Las contraseñas no coinciden o están vacías. No se cambió nada."; return; fi
+    echo "root:$p1" | chpasswd || { err "No se pudo poner la contraseña."; return; }
+    mkdir -p /etc/ssh/sshd_config.d
+    cat > /etc/ssh/sshd_config.d/00-root.conf <<'CONF'
+PermitRootLogin yes
+PasswordAuthentication yes
+CONF
+    if ! sshd -t 2>/dev/null; then err "La configuración SSH no validó; no se reinició SSH."; return; fi
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
+    local ip; ip="$(server_address)"
+    render_card magenta "VPS A ROOT LISTO" \
+        "Ya puedes entrar directo como root:" \
+        "ssh root@$ip" \
+        "Prueba en una conexión nueva sin cerrar esta."
+}
+
 submenu_herramientas() {
     while true; do
         render_submenu magenta "HERRAMIENTAS" \
@@ -4413,7 +4434,8 @@ submenu_herramientas() {
             "6) Bloquear torrents" \
             "7) Cambiar nombre del servidor" \
             "8) Auto iniciar el panel al entrar" \
-            "9) Reiniciar el VPS"
+            "9) Reiniciar el VPS" \
+            "10) Pasar la VPS a root (contraseña)"
         read -rp "Elige: " op
         case "$op" in
             1) tool_puertos ;;
@@ -4425,6 +4447,7 @@ submenu_herramientas() {
             7) read -rp "Nuevo nombre: " hn; hostnamectl set-hostname "$hn" 2>/dev/null && ok "Nombre cambiado a $hn (reinicia para verlo)." ;;
             8) tool_autorun ;;
             9) read -rp "¿Reiniciar el VPS ahora? [s/N]: " r; [[ "$r" == "s" ]] && reboot ;;
+            10) tool_root ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
