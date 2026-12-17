@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.21"
+XRAYPRO_VERSION="5.22"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2457,9 +2457,16 @@ class HCRServer:
         for a in addrs:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(a); srv.listen(128); srvs.append(srv)
+            try:
+                srv.bind(a); srv.listen(128)
+            except OSError as e:
+                print(f"HCR puerto {a[1]} no disponible ({e}); se omite", flush=True)
+                srv.close(); continue
+            srvs.append(srv)
             print(f"HCR escuchando en {a[0]}:{a[1]} -> destino "
                   f"{self.target_addr[0]}:{self.target_addr[1]}", flush=True)
+        if not srvs:
+            raise SystemExit("HCR: ningun puerto disponible")
         for srv in srvs[1:]:
             threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
         self._accept_loop(srvs[0])
