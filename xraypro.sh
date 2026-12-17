@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.18"
+XRAYPRO_VERSION="5.20"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -215,6 +215,7 @@ After=network.target
 
 [Service]
 User=root
+ExecCondition=/usr/bin/test ! -f $BASE_DIR/panel_mode
 ExecStart=/usr/bin/python3 $BASE_DIR/check_server.py $(py_get checkPort) $DATA_FILE
 Restart=on-failure
 
@@ -457,6 +458,7 @@ SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "xraypro-stunn
              "slowdns": "xraypro-slowdns", "bhttp": "xraypro-bhttp",
              "squid": "squid", "openvpn": "openvpn-server@xraypro",
              "udpcustom": "xraypro-udpcustom", "hysteria": "xraypro-hysteria",
+             "hcr": "xraypro-hcr",
              "py_simple": "xraypro-py_simple", "py_secured": "xraypro-py_secured",
              "py_direct": "xraypro-py_direct", "py_openvpn": "xraypro-py_openvpn",
              "py_get": "xraypro-py_get", "py_bypass": "xraypro-py_bypass"}
@@ -1172,7 +1174,14 @@ panel_encender() {
     ssh_fw_open "$PANEL_PORT" tcp
     sleep 2
     if systemctl is-active --quiet x-ui; then
-        ok "Modo panel ACTIVO: TX-UI manda en Xray y responde el chequeo UUID en el 89."
+        local prueba; prueba="$(curl -s --max-time 4 "http://127.0.0.1:89/?uuid=prueba")"
+        if [[ "$prueba" == *'"found"'* ]]; then
+            ok "Modo panel ACTIVO: TX-UI manda en Xray y responde el chequeo UUID en el 89."
+        else
+            warn "El panel arrancó, pero el 89 aún no responde como panel: $prueba"
+            ss -ltnp 2>/dev/null | grep ":89 " | head -2
+            warn "Si lo ocupa xraypro-check: systemctl stop xraypro-check && systemctl restart x-ui"
+        fi
     else
         err "El panel no arrancó. Registro:"
         journalctl -u x-ui -n 8 --no-pager 2>/dev/null | tail -8
@@ -1469,7 +1478,13 @@ install_all() {
         warn "Detectado el panel viejo (x-ui): ocupa el puerto 89 y los puertos de sus inbounds."
         warn "Para migrar del todo: systemctl stop x-ui && systemctl disable x-ui"
     fi
-    systemctl restart xray xraypro-check
+    if [[ -f "$BASE_DIR/panel_mode" ]]; then
+        systemctl stop xray xraypro-check 2>/dev/null || true
+        systemctl disable xray xraypro-check >/dev/null 2>&1 || true
+        systemctl restart x-ui 2>/dev/null || true
+    else
+        systemctl restart xray xraypro-check
+    fi
     systemctl start xraypro-expire.timer
     open_ports
     echo
@@ -2259,6 +2274,324 @@ PYEOF
     chmod 755 "$BASE_DIR/bhttp_server.py"
 }
 
+write_hcr_server() {
+    cat > "$BASE_DIR/hcr_server.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""Servidor HCR (HTTP Core Relay) — implementación limpia.
+
+Escrita desde cero a partir del formato de frames documentado en
+ANALISIS_HCR.txt (cabecera de petición de 62 bytes, respuesta de
+14 bytes, máscara XOR con keystream SHA-256 en contador). No se
+copió código de ninguna implementación existente.
+
+Cada sesión HCR se entrega a un destino TCP local (por defecto el
+SSH en 127.0.0.1:22): la autenticación real es la del SSH que
+viaja dentro del túnel, igual que en BHTTP.
+
+Uso:
+    python3 hcr_server.py [--listen 0.0.0.0:8080] [--target 127.0.0.1:22]
+"""
+import argparse
+import hashlib
+import socket
+import struct
+import sys
+import threading
+import time
+
+VERSION = 0x01
+MAX_PAYLOAD = 262144          # 256 KB
+DOWN_FRAME = 16384            # bytes leídos del destino por frame
+DOWN_BUFFER_CAP = 4 * 1024 * 1024
+POLL_TIMEOUT = 10.0
+IDLE_TIMEOUT = 300.0
+REORDER_WINDOW = 255
+
+CODE_CONNECT, CODE_DATA, CODE_POLL, CODE_ACK, CODE_CLOSE, CODE_PING = 1, 2, 3, 4, 5, 6
+STATUS_OK, STATUS_POLL_DATA, STATUS_POLL_TIMEOUT, STATUS_CLOSED, STATUS_ERROR = 0, 1, 2, 3, 4
+
+
+def mask(session_id: bytes, code: int, seq: int, direction: int, data: bytes) -> bytes:
+    """XOR con keystream SHA-256 en contador (ofuscación del protocolo)."""
+    if not data:
+        return data
+    keystream = bytearray()
+    for block_index in range((len(data) + 31) // 32):
+        seed = (session_id + bytes([code]) + struct.pack(">Q", seq)
+                + bytes([direction]) + struct.pack(">I", block_index))
+        keystream += hashlib.sha256(seed).digest()
+    mixed = int.from_bytes(data, "big") ^ int.from_bytes(
+        bytes(keystream[:len(data)]), "big")
+    return mixed.to_bytes(len(data), "big")
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        part = sock.recv(n - len(buf))
+        if not part:
+            raise ConnectionError("conexión cerrada")
+        buf += part
+    return bytes(buf)
+
+
+class Session:
+    """Una sesión HCR unida a una conexión TCP destino (SSH)."""
+
+    def __init__(self, session_id: bytes, target_addr):
+        self.session_id = session_id
+        self.target = socket.create_connection(target_addr, timeout=10)
+        self.target.settimeout(None)
+        self.cond = threading.Condition()
+        self.down_frames = []        # frames de bajada por índice
+        self.acked = -1              # último índice confirmado por Ack
+        self.up_expected = 0         # próximo seq de subida esperado
+        self.up_pending = {}         # seq -> payload fuera de orden
+        self.closed = False
+        self.last_activity = time.time()
+        self._reader = threading.Thread(target=self._read_target, daemon=True)
+        self._reader.start()
+
+    def touch(self):
+        self.last_activity = time.time()
+
+    def _buffered_bytes(self):
+        return sum(len(f) for f in self.down_frames[self.acked + 1:])
+
+    def _read_target(self):
+        try:
+            while True:
+                with self.cond:
+                    while (not self.closed
+                           and self._buffered_bytes() >= DOWN_BUFFER_CAP):
+                        self.cond.wait(timeout=1.0)
+                    if self.closed:
+                        return
+                data = self.target.recv(DOWN_FRAME)
+                if not data:
+                    break
+                with self.cond:
+                    self.down_frames.append(data)
+                    self.cond.notify_all()
+        except OSError:
+            pass
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def write_upload(self, seq: int, payload: bytes) -> int:
+        """Subida con reordenación; devuelve el próximo seq esperado."""
+        with self.cond:
+            self.touch()
+            if seq == self.up_expected:
+                self._deliver(payload)
+                self.up_expected += 1
+                while self.up_expected in self.up_pending:
+                    self._deliver(self.up_pending.pop(self.up_expected))
+                    self.up_expected += 1
+            elif self.up_expected < seq <= self.up_expected + REORDER_WINDOW:
+                self.up_pending.setdefault(seq, payload)
+            # seq < esperado: duplicado, se ignora (idempotente)
+            return self.up_expected
+
+    def _deliver(self, payload: bytes):
+        try:
+            self.target.sendall(payload)
+        except OSError:
+            self.closed = True
+            self.cond.notify_all()
+
+    def poll(self, seq: int, max_chunks: int):
+        """Long-poll de bajada. Devuelve (status, payload_sin_máscara)."""
+        max_chunks = max(1, min(32, max_chunks))
+        deadline = time.time() + POLL_TIMEOUT
+        with self.cond:
+            self.touch()
+            while seq >= len(self.down_frames) and not self.closed:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return STATUS_POLL_TIMEOUT, b""
+                self.cond.wait(timeout=remaining)
+            if seq >= len(self.down_frames):
+                return STATUS_CLOSED, b""
+            chunks = self.down_frames[seq:seq + max_chunks]
+            payload = b"".join(struct.pack(">I", len(c)) + c for c in chunks)
+            return STATUS_POLL_DATA, payload
+
+    def ack(self, seq: int):
+        with self.cond:
+            self.touch()
+            if seq > self.acked:
+                self.acked = seq
+            self.cond.notify_all()
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        try:
+            self.target.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.target.close()
+        except OSError:
+            pass
+
+
+class HCRServer:
+    def __init__(self, listen_addr, target_addr, max_sessions=10000,
+                 max_per_ip=200):
+        self.listen_addr = listen_addr
+        self.target_addr = target_addr
+        self.max_sessions = max_sessions
+        self.max_per_ip = max_per_ip
+        self.sessions = {}
+        self.lock = threading.Lock()
+        self.per_ip = {}
+
+    def serve_forever(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(self.listen_addr)
+        srv.listen(128)
+        threading.Thread(target=self._reaper, daemon=True).start()
+        print(f"HCR escuchando en {self.listen_addr[0]}:{self.listen_addr[1]}"
+              f" -> destino {self.target_addr[0]}:{self.target_addr[1]}",
+              flush=True)
+        while True:
+            conn, addr = srv.accept()
+            threading.Thread(target=self._handle_conn, args=(conn, addr),
+                             daemon=True).start()
+
+    def _reaper(self):
+        while True:
+            time.sleep(30)
+            now = time.time()
+            with self.lock:
+                stale = [sid for sid, s in self.sessions.items()
+                         if now - s.last_activity > IDLE_TIMEOUT]
+                for sid in stale:
+                    self.sessions.pop(sid).close()
+
+    def _get_or_create_session(self, session_id: bytes, client_ip: str):
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is not None:
+                return session
+            if len(self.sessions) >= self.max_sessions:
+                return None
+            if self.per_ip.get(client_ip, 0) >= self.max_per_ip:
+                return None
+            session = Session(session_id, self.target_addr)
+            self.sessions[session_id] = session
+            self.per_ip[client_ip] = self.per_ip.get(client_ip, 0) + 1
+            return session
+
+    def _drop_session(self, session_id: bytes):
+        with self.lock:
+            session = self.sessions.pop(session_id, None)
+        if session is not None:
+            session.close()
+
+    def _reply(self, conn, session_id, code, seq, status, payload=b""):
+        masked = mask(session_id, code, seq, 1, payload)
+        header = struct.pack(">BBQI", status, VERSION, seq, len(masked))
+        conn.sendall(header + masked)
+
+    def _handle_conn(self, conn: socket.socket, addr):
+        client_ip = addr[0]
+        try:
+            conn.settimeout(IDLE_TIMEOUT)
+            while True:
+                header = recv_exact(conn, 62)
+                code, version = header[0], header[1]
+                session_id = header[2:18]
+                # AuthKey header[18:50]: no se valida (la autenticación
+                # real es el SSH interior, como en BHTTP).
+                seq, payload_len = struct.unpack(">QI", header[50:62])
+                if version != VERSION or code not in (1, 2, 3, 4, 5, 6) \
+                        or payload_len > MAX_PAYLOAD \
+                        or session_id == b"\x00" * 16:
+                    return
+                raw = recv_exact(conn, payload_len) if payload_len else b""
+                payload = mask(session_id, code, seq, 0, raw)
+
+                if code == CODE_CONNECT:
+                    if seq != 0 or payload_len != 0:
+                        self._reply(conn, session_id, code, seq, STATUS_ERROR)
+                        continue
+                    try:
+                        session = self._get_or_create_session(session_id,
+                                                               client_ip)
+                    except OSError:
+                        session = None
+                    if session is None:
+                        self._reply(conn, session_id, code, seq, STATUS_ERROR)
+                        continue
+                    token = session_id + b"\x00" * 16
+                    self._reply(conn, session_id, code, seq, STATUS_OK, token)
+                    continue
+
+                with self.lock:
+                    session = self.sessions.get(session_id)
+                if session is None:
+                    self._reply(conn, session_id, code, seq, STATUS_CLOSED)
+                    continue
+
+                if code == CODE_DATA:
+                    expected = session.write_upload(seq, payload)
+                    self._reply(conn, session_id, code, expected, STATUS_OK)
+                elif code == CODE_POLL:
+                    max_chunks = struct.unpack(">H", payload[:2])[0] \
+                        if len(payload) >= 2 else 1
+                    status, data = session.poll(seq, max_chunks)
+                    self._reply(conn, session_id, code, seq, status, data)
+                elif code == CODE_ACK:
+                    session.ack(seq)
+                    self._reply(conn, session_id, code, seq, STATUS_OK)
+                elif code == CODE_PING:
+                    status = STATUS_CLOSED if session.closed else STATUS_OK
+                    if status == STATUS_OK:
+                        session.touch()
+                    self._reply(conn, session_id, code, seq, status)
+                elif code == CODE_CLOSE:
+                    self._reply(conn, session_id, code, seq, STATUS_CLOSED)
+                    self._drop_session(session_id)
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def parse_addr(text: str, default_port: int):
+    host, sep, port = text.rpartition(":")
+    if not sep:
+        return text, default_port
+    return host or "0.0.0.0", int(port)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Servidor HCR")
+    parser.add_argument("--listen", default="0.0.0.0:8080",
+                        help="dirección de escucha host:puerto")
+    parser.add_argument("--target", default="127.0.0.1:22",
+                        help="destino TCP de cada sesión (SSH local)")
+    args = parser.parse_args()
+    listen = parse_addr(args.listen, 8080)
+    target = parse_addr(args.target, 22)
+    HCRServer(listen, target).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod 755 "$BASE_DIR/hcr_server.py"
+}
+
 # ---------- SSH / túneles ----------
 # Usuarios SSH del sistema (/bin/false) con vencimiento y límite
 # de conexiones; servicios: OpenSSH, Dropbear, Stunnel, SSLH,
@@ -2288,6 +2621,7 @@ for nombre, defecto in [("openssh", {"port": 22, "enabled": True}),
                         ("udpgw", {"port": 7300, "enabled": False}),
                         ("slowdns", {"domain": "", "port": 5300, "enabled": False, "pubkey": ""}),
                         ("bhttp", {"port": 8082, "enabled": False}),
+                        ("hcr", {"port": 8080, "enabled": False}),
                         ("wss", {"port": 8444, "enabled": False}),
                         ("squid", {"port": 3128, "enabled": False}),
                         ("openvpn", {"port": 1194, "enabled": False}),
@@ -2725,6 +3059,14 @@ setup_slowdns() {
     read -rp "Dominio NS (ej. ns.tudominio.com): " dominio
     [[ -z "$dominio" ]] && { err "Sin dominio no se puede."; return; }
     ssh_svc_set slowdns domain "$dominio"; ssh_svc_set slowdns enabled True
+    # Un binario presente pero roto (descarga cortada, HTML de
+    # error, otra arquitectura) da "Exec format error" en
+    # systemd y antes bloqueaba la re-descarga para siempre.
+    if [[ -x /usr/local/bin/dnstt-server ]] && \
+       ! /usr/local/bin/dnstt-server -h >/dev/null 2>&1; then
+        info "El dnstt que había está roto; se baja de nuevo..."
+        rm -f /usr/local/bin/dnstt-server
+    fi
     if [[ ! -x /usr/local/bin/dnstt-server ]]; then
         info "Descargando dnstt..."
         local arch; arch="$(uname -m)"
@@ -2740,7 +3082,8 @@ setup_slowdns() {
             (cd /tmp/dnstt-src/dnstt-server && go build -o /usr/local/bin/dnstt-server . 2>/dev/null) || true
         fi
     fi
-    if [[ ! -x /usr/local/bin/dnstt-server ]]; then
+    if [[ ! -x /usr/local/bin/dnstt-server ]] || \
+       ! /usr/local/bin/dnstt-server -h >/dev/null 2>&1; then
         err "No se pudo obtener dnstt-server. Revisa la conexión del servidor."
         return
     fi
@@ -2820,9 +3163,46 @@ EOF
     fi
 }
 
+setup_hcr() {
+    read -rp "Puerto HCR [$(ssh_svc_get hcr port)]: " port; port="${port:-$(ssh_svc_get hcr port)}"
+    port="${port:-8080}"
+    ssh_svc_set hcr port "$port"; ssh_svc_set hcr enabled True
+    write_hcr_server
+    cat > /etc/systemd/system/xraypro-hcr.service <<EOF
+[Unit]
+Description=XRAYPRO HCR -> SSH
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/hcr_server.py --listen 0.0.0.0:$port --target 127.0.0.1:$(ssh_svc_get openssh port)
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-hcr >/dev/null 2>&1
+    systemctl restart xraypro-hcr 2>/dev/null || true
+    ssh_fw_open "$port" tcp
+    sleep 1
+    local estado; estado="$(systemctl is-active xraypro-hcr 2>/dev/null)"
+    render_card cyan "HCR CONFIGURADO · DATOS PARA EL GEN" \
+        "Estado:  $(marca_estado "$estado")" \
+        "Servidor: $(server_address)" \
+        "Puerto:  $port" \
+        "Destino: SSH 127.0.0.1:$(ssh_svc_get openssh port)" \
+        "TLS: apagado (hcr_tls: false)" \
+        "Gen: tipo HCR · TunnelType 9"
+    if [[ "$estado" != "active" ]]; then
+        warn "El servicio no arrancó. Registro:"
+        journalctl -u xraypro-hcr -n 8 --no-pager 2>/dev/null | tail -8
+    fi
+}
+
 ssh_status() {
     echo "Servicios SSH / túneles:"
-    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr; do
         local port; port="$(ssh_svc_get "$svc" port)"
         local en; en="$(ssh_svc_get "$svc" enabled)"
         local estado="apagado"
@@ -2835,6 +3215,7 @@ ssh_status() {
             udpgw) systemctl is-active --quiet xraypro-udpgw 2>/dev/null && estado="activo" ;;
             slowdns) systemctl is-active --quiet xraypro-slowdns 2>/dev/null && estado="activo" ;;
             bhttp) systemctl is-active --quiet xraypro-bhttp 2>/dev/null && estado="activo" ;;
+            hcr) systemctl is-active --quiet xraypro-hcr 2>/dev/null && estado="activo" ;;
         esac
         echo "  $svc: puerto $port  ($estado)"
     done
@@ -3452,6 +3833,7 @@ ssh_proto_unit() {
         wss) echo "xraypro-stunnel" ;; squid) echo "squid" ;;
         openvpn) echo "openvpn-server@xraypro" ;;
         udpcustom) echo "xraypro-udpcustom" ;; hysteria) echo "xraypro-hysteria" ;;
+        hcr) echo "xraypro-hcr" ;;
         py_*) echo "xraypro-$1" ;;
     esac
 }
@@ -3464,6 +3846,7 @@ ssh_proto_setup() {
         slowdns) setup_slowdns ;; bhttp) setup_bhttp ;; wss) setup_wss ;;
         squid) setup_squid ;; openvpn) setup_openvpn ;;
         udpcustom) setup_udpcustom ;; hysteria) setup_hysteria ;;
+        hcr) setup_hcr ;;
         py_simple) pyproxy_setup py_simple simple ;;
         py_secured) pyproxy_setup py_secured secured ;;
         py_direct) pyproxy_setup py_direct direct ;;
@@ -3475,7 +3858,7 @@ ssh_proto_setup() {
 
 render_ssh_menu() {
     local estados=""
-    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr; do
         estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
     done
     python3 - "$DATA_FILE" "$estados" <<'PY'
@@ -3512,13 +3895,14 @@ nombres = [("openssh", "OpenSSH"), ("dropbear", "Dropbear"),
            ("ws", "WebSocket"), ("wss", "WebSocket+SSL"),
            ("squid", "Squid proxy"), ("openvpn", "OpenVPN"),
            ("udpgw", "UDPGW"), ("slowdns", "SlowDNS"), ("bhttp", "BHTTP"),
-           ("udpcustom", "UDP-Custom"), ("hysteria", "UDP-Hysteria")]
+           ("udpcustom", "UDP-Custom"), ("hysteria", "UDP-Hysteria"),
+           ("hcr", "HCR")]
 for i, (clave, nombre) in enumerate(nombres, 11):
     activo = estados.get(clave) == "active"
     marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
     puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
     line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
-line(YELLOW, "24) Proxies Python (SIMPLE/DIRECT/GET...)")
+line(YELLOW, "25) Proxies Python (SIMPLE/DIRECT/GET...)")
 
 bottom(YELLOW)
 print("  0) Volver al menú principal")
@@ -3617,7 +4001,8 @@ ssh_menu() {
             21) ssh_proto_menu bhttp "BHTTP" ;;
             22) ssh_proto_menu udpcustom "UDP-Custom" ;;
             23) ssh_proto_menu hysteria "UDP-Hysteria" ;;
-            24) pyproxy_menu ;;
+            24) ssh_proto_menu hcr "HCR" ;;
+            25) pyproxy_menu ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -4117,7 +4502,7 @@ monitor_protocolos() {
     while true; do
         clear
         local lineas=()
-        for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria; do
+        for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr; do
             local unit estado puertos nombre
             unit="$(ssh_proto_unit "$svc")"
             estado="$(systemctl is-active "$unit" 2>/dev/null)"
@@ -4129,7 +4514,8 @@ monitor_protocolos() {
                 squid) nombre="Squid" ;; openvpn) nombre="OpenVPN" ;;
                 udpgw) nombre="UDPGW" ;; slowdns) nombre="SlowDNS" ;;
                 bhttp) nombre="BHTTP" ;; udpcustom) nombre="UDP-Custom" ;;
-                hysteria) nombre="UDP-Hysteria" ;; *) nombre="$svc" ;;
+                hysteria) nombre="UDP-Hysteria" ;; hcr) nombre="HCR" ;;
+                *) nombre="$svc" ;;
             esac
             lineas+=("$(printf '%-14s :%-12s %s' "$nombre" "$puertos" "$(marca_estado "$estado")")")
         done
@@ -4778,6 +5164,7 @@ After=network.target
 
 [Service]
 User=root
+ExecCondition=/usr/bin/test ! -f $BASE_DIR/panel_mode
 ExecStart=/usr/bin/python3 $CHECK_PY
 Restart=on-failure
 
@@ -4820,7 +5207,9 @@ submenu_servicio() {
             "3) Actualizar núcleo Xray"
         read -rp "Elige: " op
         case "$op" in
-            1) svc_status ;; 2) systemctl restart xray xraypro-check; ok "Servicios reiniciados." ;; 3) update_xray ;;
+            1) svc_status ;;
+            2) if panel_mode_on; then systemctl restart x-ui; ok "Modo panel: TX-UI reiniciado (el chequeo lo responde el panel)."; else systemctl restart xray xraypro-check; ok "Servicios reiniciados."; fi ;;
+            3) update_xray ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
     done
@@ -5009,7 +5398,12 @@ case "${1:-}" in
     expire-now) init_data; expire_now ;;
     refresh-services)
         init_data; write_check_server; write_bot; write_checkuser_server
-        systemctl restart xraypro-check xraypro-bot 2>/dev/null || true
+        if [[ -f "$BASE_DIR/panel_mode" ]]; then
+            systemctl stop xraypro-check 2>/dev/null || true
+            systemctl restart xraypro-bot 2>/dev/null || true
+        else
+            systemctl restart xraypro-check xraypro-bot 2>/dev/null || true
+        fi
         systemctl restart xraypro-checkuser 2>/dev/null || true
         ;;
     install)    install_all ;;
