@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.28"
+XRAYPRO_VERSION="5.29"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1331,6 +1331,110 @@ panel_ruta() {
     warn "Guarda esa dirección: sin la ruta secreta el panel no abre."
 }
 
+# ---------- panel alterno XPanel (Laravel + sing-box) ----------
+# XPanel NO reemplaza a TX-UI: es opción alterna. Instala nginx+MariaDB+PHP8.1
+# y maneja usuarios SSH/sing-box; puede chocar en 80/443 con inbounds del
+# script. Los datos del modo script (BASE_DIR) no se tocan.
+XPANEL_INSTALL_URL="https://raw.githubusercontent.com/xpanel-cp/XPanel-SSH-User-Management/master/install.sh"
+
+xpanel_instalado() { [[ -d /var/www/html/app ]] || systemctl list-unit-files 2>/dev/null | grep -q '^checkuser89'; }
+
+xpanel_checkuser_install() {
+    mkdir -p /opt/xraypro-checkuser89
+    cat > /opt/xraypro-checkuser89/checkuser.php <<'PHP'
+<?php
+header('Content-Type: application/json');
+$uuid = trim($_GET['uuid'] ?? '');
+if ($uuid === '') { echo json_encode(['days'=>0]); exit; }
+$envFile = getenv('XPANEL_ENV') ?: '';
+if (!$envFile) { foreach (['/var/www/html/app/.env','/var/www/html/.env','/var/www/xpanel/.env'] as $c) { if (is_file($c)) { $envFile=$c; break; } } }
+$env = [];
+if ($envFile && is_file($envFile)) { foreach (file($envFile, FILE_IGNORE_NEW_LINES) as $line) { if (preg_match('/^\s*([A-Z_]+)\s*=\s*(.*)$/', $line, $m)) $env[$m[1]] = trim($m[2], "\"'"); } }
+try {
+    if (($env['DB_CONNECTION'] ?? 'mysql') === 'sqlite') { $pdo = new PDO('sqlite:'.($env['DB_DATABASE'] ?? '')); }
+    else { $pdo = new PDO('mysql:host='.($env['DB_HOST'] ?? '127.0.0.1').';port='.($env['DB_PORT'] ?? '3306').';dbname='.($env['DB_DATABASE'] ?? ''), $env['DB_USERNAME'] ?? '', $env['DB_PASSWORD'] ?? '', [PDO::ATTR_TIMEOUT=>3]); }
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $st = $pdo->query("SELECT end_date, status, detail_sb FROM singboxes");
+    $days = 0;
+    foreach ($st as $row) {
+        $d = json_decode($row['detail_sb'] ?? '', true);
+        if (!is_array($d) || strcasecmp((string)($d['uuid'] ?? ''), $uuid) !== 0) continue;
+        if (strtolower((string)$row['status']) !== 'active') { $days = 0; break; }
+        $end = trim((string)($row['end_date'] ?? ''));
+        if ($end === '' || $end === '0000-00-00') { $days = 3650; break; }
+        $days = max(0, (int)floor((strtotime($end.' 23:59:59') - time()) / 86400));
+        break;
+    }
+    echo json_encode(['days' => $days]);
+} catch (Throwable $e) { echo json_encode(['days' => 0]); }
+PHP
+    local phpbin; phpbin="$(command -v php || echo /usr/bin/php)"
+    cat > /etc/systemd/system/checkuser89.service <<EOF
+[Unit]
+Description=CheckUser V2Ray puerto 89 (XPanel/XRAYPRO)
+After=network.target mariadb.service mysql.service
+
+[Service]
+Type=simple
+ExecStart=$phpbin -S 0.0.0.0:89 -t /opt/xraypro-checkuser89 /opt/xraypro-checkuser89/checkuser.php
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable checkuser89 >/dev/null 2>&1 || true
+    # El 89 lo puede ocupar xraypro-check (script) o TX-UI: no pelear.
+    if ss -ltn 2>/dev/null | grep -q ':89 '; then
+        warn "El puerto 89 ya está ocupado (script o TX-UI). CheckUser XPanel queda instalado pero sin arrancar."
+        warn "Para usarlo: apaga el otro chequeo y luego: systemctl restart checkuser89"
+    else
+        systemctl restart checkuser89 2>/dev/null || true
+        ssh_fw_open 89 tcp
+        ok "CheckUser V2Ray activo en el puerto 89: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+    fi
+}
+
+xpanel_install() {
+    warn "XPanel es pesado: instala nginx, MariaDB y PHP 8.1, maneja sing-box (no Xray)"
+    warn "y puede chocar en 80/443 con tus inbounds. Tus usuarios del script no se tocan."
+    warn "Recomendado en VPS limpia o de prueba, no encima de tu OVH en producción."
+    read -rp "¿Instalar XPanel de todos modos? (s/N): " r
+    [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado."; return; }
+    info "Descargando instalador oficial de XPanel..."
+    if ! curl -Ls --max-time 120 -o /tmp/xpanel-install.sh "$XPANEL_INSTALL_URL"; then
+        err "No se pudo descargar el instalador de XPanel."; return
+    fi
+    bash /tmp/xpanel-install.sh
+    xpanel_checkuser_install
+    xpanel_estado
+}
+
+xpanel_estado() {
+    render_card cyan "PANEL XPANEL (alterno)" \
+        "Panel: $([[ -d /var/www/html/app ]] && echo instalado || echo 'no instalado')" \
+        "CheckUser 89: $(systemctl is-active checkuser89 2>/dev/null)  $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" \
+        "Nota: XPanel maneja sing-box; TX-UI y el modo script siguen disponibles."
+}
+
+xpanel_menu() {
+    while true; do
+        render_submenu cyan "PANEL XPANEL (alterno a TX-UI)" \
+            "1) Instalar XPanel + CheckUser 89" \
+            "2) Solo instalar/reparar CheckUser 89" \
+            "3) Ver estado" \
+            "4) Apagar CheckUser 89"
+        read -rp "Elige: " op
+        case "$op" in
+            1) xpanel_install ;; 2) xpanel_checkuser_install ;;
+            3) xpanel_estado ;; 4) systemctl stop checkuser89 2>/dev/null; ok "CheckUser 89 apagado." ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
 panel_menu() {
     while true; do
         local est; est="$(systemctl is-active x-ui 2>/dev/null)"
@@ -1342,11 +1446,12 @@ panel_menu() {
             "4) Ver estado y credenciales" \
             "5) Cambiar contraseña del panel" \
             "6) Activar HTTPS (certificado Let's Encrypt)" \
-            "7) Ruta secreta del panel (quita la alerta de seguridad)"
+            "7) Ruta secreta del panel (quita la alerta de seguridad)" \
+            "8) Panel alterno XPanel + CheckUser 89"
         read -rp "Elige: " op
         case "$op" in
             1) panel_install ;; 2) panel_encender ;; 3) panel_apagar ;;
-            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;; 7) panel_ruta ;;
+            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;; 7) panel_ruta ;; 8) xpanel_menu ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
