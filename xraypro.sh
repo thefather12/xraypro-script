@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.35"
+XRAYPRO_VERSION="5.36"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2246,6 +2246,129 @@ xpanel_diag_curl() {  # puerto -> codigo HTTP local o "sin respuesta"
     fi
 }
 
+# Raiz web real del panel: la primera candidata que exista con index.php.
+xpanel_root_detectado() {
+    local r
+    for r in /var/www/html/cp /var/www/html/app/public /var/www/html/public; do
+        [[ -f "$r/index.php" ]] && { echo "$r"; return; }
+    done
+}
+
+# Socket de PHP-FPM: el que exista en /run/php, o el de la unidad detectada.
+xpanel_php_sock() {
+    local s u
+    for s in /run/php/php*-fpm.sock /var/run/php/php*-fpm.sock; do
+        [[ -S "$s" ]] && { echo "$s"; return; }
+    done
+    u="$(xpanel_php_unit)"   # php8.1-fpm -> /run/php/php8.1-fpm.sock
+    [[ -n "$u" ]] && { echo "/run/php/${u}.sock"; return; }
+    echo "/run/php/php8.1-fpm.sock"
+}
+
+# Escribe el bloque server del panel: destino puerto root socket_php
+xpanel_escribir_bloque_panel() {
+    local destino="$1" puerto="$2" root="$3" sock="$4" ioncube="" include_php
+    if [[ -f /etc/nginx/snippets/fastcgi-php.conf ]]; then
+        include_php='        include snippets/fastcgi-php.conf;'
+    else
+        include_php='        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;'
+    fi
+    if [[ -f /usr/local/ioncube/ioncube_loader_lin_8.1.so ]]; then
+        ioncube='        fastcgi_param PHP_ADMIN_VALUE "zend_extension=/usr/local/ioncube/ioncube_loader_lin_8.1.so";'
+    fi
+    cat > "$destino" <<EOF
+# Bloque del panel XPanel (creado/restaurado por XRAYPRO)
+server {
+    listen $puerto;
+    listen [::]:$puerto;
+    server_name _;
+    root $root;
+    index index.php index.html;
+    client_max_body_size 100m;
+
+    location / {
+        try_files \$uri \$uri/ /index.php?\$query_string;
+    }
+    location ~ \\.php\$ {
+$include_php
+        fastcgi_pass unix:$sock;
+        fastcgi_param PHP_VALUE "memory_limit=4096M";
+$ioncube
+    }
+    location ~ /\\.ht {
+        deny all;
+    }
+}
+EOF
+}
+
+# Cuando falta el bloque del panel en nginx: lo crea/restaura y lo prueba.
+xpanel_reparar_acceso() {
+    local root puerto guardado sock destino enlace bak_destino="" bak_enlace=""
+    root="$(xpanel_root_detectado)"
+    if [[ -z "$root" ]]; then
+        err "No encontré la raíz del panel (busqué /var/www/html/cp y /var/www/html/app/public con index.php)."
+        warn "El panel no está instalado completo: reinstálalo con la opción 1) Instalar / reinstalar XPanel."
+        return 1
+    fi
+    if [[ -n "$(xpanel_panel_listens)" ]]; then
+        info "El bloque del panel ya existe en nginx; usa 9) Diagnosticar acceso al panel."
+        return 0
+    fi
+    guardado="$(xpanel_port_file Xpanelport)"
+    [[ "$guardado" =~ ^[0-9]+$ ]] || guardado="$(xpanel_env_val PORT_PANEL)"
+    [[ "$guardado" =~ ^[0-9]+$ ]] || guardado=8081
+    puerto="$guardado"
+    # Puerto guardado si está libre; si lo ocupa otro proceso, el siguiente libre.
+    while [[ -n "$(xpanel_puerto_ocupante "$puerto")" ]]; do puerto=$((puerto+1)); done
+    sock="$(xpanel_php_sock)"
+    destino=/etc/nginx/sites-available/xpanel
+    enlace=/etc/nginx/sites-enabled/xpanel
+    warn "Falta el bloque del panel en nginx. Voy a crearlo así:"
+    echo "  Archivo: $destino (enlace en sites-enabled)"
+    echo "  Puerto: $puerto$([[ "$puerto" != "$guardado" ]] && echo " (el guardado $guardado estaba ocupado)")"
+    echo "  Raíz: $root"
+    echo "  PHP-FPM: unix:$sock"
+    read -rp "¿Crear el bloque y reiniciar nginx? [s/N]: " r
+    [[ "$r" =~ ^[sS]$ ]] || { info "Sin cambios."; return 0; }
+
+    mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+    local sello; sello="$(date +%Y%m%d-%H%M%S)"
+    if [[ -e "$destino" || -L "$destino" ]]; then
+        bak_destino="$destino.xraypro-bak-$sello"; cp -a "$destino" "$bak_destino"
+    fi
+    if [[ -e "$enlace" || -L "$enlace" ]]; then
+        bak_enlace="$enlace.xraypro-bak-$sello"; cp -a "$enlace" "$bak_enlace"
+    fi
+    xpanel_escribir_bloque_panel "$destino" "$puerto" "$root" "$sock"
+    ln -sfn "$destino" "$enlace"
+    if ! nginx -t; then
+        err "nginx -t falló; revierto el bloque nuevo."
+        rm -f "$enlace"
+        if [[ -n "$bak_destino" ]]; then cp -a "$bak_destino" "$destino"; else rm -f "$destino"; fi
+        [[ -n "$bak_enlace" ]] && cp -a "$bak_enlace" "$enlace"
+        nginx -t >/dev/null 2>&1 && systemctl restart nginx 2>/dev/null
+        return 1
+    fi
+    if [[ "$puerto" != "$guardado" ]]; then
+        [[ -f /var/www/xpanelport ]] && cp /var/www/xpanelport "/var/www/xpanelport.xraypro-bak-$sello"
+        [[ -f /var/www/html/app/.env ]] && cp /var/www/html/app/.env "/var/www/html/app/.env.xraypro-bak-$sello"
+        xpanel_set_port_file Xpanelport "$puerto"
+        [[ -f /var/www/html/app/.env ]] && sed -i "s|^PORT_PANEL=.*|PORT_PANEL=$puerto|" /var/www/html/app/.env
+    fi
+    ssh_fw_open "$puerto" tcp
+    if systemctl restart nginx; then
+        sleep 1
+        ok "Bloque del panel creado y nginx reiniciado."
+        echo "Prueba local: 127.0.0.1:$puerto/login -> $(xpanel_diag_curl "$puerto")"
+        ok "Panel: $(xpanel_url)"
+    else
+        err "nginx no arrancó; revisa Ver logs > nginx. Respaldo: ${bak_destino:-sin archivo previo}"
+        return 1
+    fi
+}
+
 xpanel_diagnosticar_acceso() {
     local p_env p_file p_url listens conf_real puerto_real ssl_real
     p_env="$(xpanel_env_val PORT_PANEL)"
@@ -2307,7 +2430,10 @@ xpanel_diagnosticar_acceso() {
     if [[ -z "$listens" ]]; then
         err "Causa probable: nginx corre, pero su config activa no trae el bloque del panel;"
         err "por eso el puerto ${guardado:-8081} rechaza la conexión."
-        warn "Reinstala el panel (opción 1) o revisa que sites-enabled apunte a la config del panel."
+        echo "  1) Reparar acceso: crear/restaurar el bloque del panel en nginx"
+        echo "  0) No tocar nada"
+        read -rp "Elige: " r
+        [[ "$r" == "1" ]] && xpanel_reparar_acceso
         return
     fi
     if [[ -n "$guardado" && "$guardado" != "$puerto_real" ]]; then
@@ -2416,7 +2542,8 @@ xpanel_menu() {
             "6) CheckUser V2Ray 89" \
             "7) Ver logs" \
             "8) Desinstalar panel" \
-            "9) Diagnosticar acceso al panel"
+            "9) Diagnosticar acceso al panel" \
+            "10) Reparar acceso al panel (crear bloque nginx)"
         read -rp "Elige: " op
         case "$op" in
             1) xpanel_install ;;
@@ -2428,6 +2555,7 @@ xpanel_menu() {
             7) xpanel_logs_menu ;;
             8) xpanel_desinstalar ;;
             9) xpanel_diagnosticar_acceso ;;
+            10) xpanel_reparar_acceso ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
