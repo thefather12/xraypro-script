@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.36"
+XRAYPRO_VERSION="5.37"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2303,6 +2303,36 @@ $ioncube
 EOF
 }
 
+
+# HTTP 500 de Laravel por permisos: storage/bootstrap no escribibles por www-data
+# (file_put_contents .../storage/framework/views Permission denied).
+# Solo permisos y caché de vistas; no toca datos ni BD.
+xpanel_reparar_permisos_laravel() {
+    local app=/var/www/html/app puerto="${1:-}" unidad
+    if [[ ! -d "$app" ]]; then
+        err "No encontré la app Laravel en $app; reinstala el panel con la opción 1."
+        return 1
+    fi
+    info "Reparando permisos de Laravel (storage y bootstrap/cache)..."
+    mkdir -p "$app/storage/framework/views" "$app/storage/framework/cache" \
+        "$app/storage/framework/sessions" "$app/storage/logs" "$app/bootstrap/cache"
+    # Vistas compiladas viejas (con dueño equivocado) fuera; se regeneran solas.
+    rm -f "$app"/storage/framework/views/*.php 2>/dev/null
+    chown -R www-data:www-data "$app/storage" "$app/bootstrap/cache"
+    chmod -R 775 "$app/storage" "$app/bootstrap/cache"
+    unidad="$(xpanel_php_unit)"
+    if [[ -n "$unidad" ]]; then
+        systemctl restart "$unidad" 2>/dev/null \
+            && ok "PHP-FPM ($unidad) reiniciado." \
+            || warn "No pude reiniciar PHP-FPM ($unidad)."
+    fi
+    sleep 1
+    if [[ "$puerto" =~ ^[0-9]+$ ]]; then
+        echo "Prueba local: 127.0.0.1:$puerto/login -> $(xpanel_diag_curl "$puerto")"
+    fi
+    ok "Permisos reparados. Panel: $(xpanel_url)"
+}
+
 # Cuando falta el bloque del panel en nginx: lo crea/restaura y lo prueba.
 xpanel_reparar_acceso() {
     local root puerto guardado sock destino enlace bak_destino="" bak_enlace=""
@@ -2313,7 +2343,16 @@ xpanel_reparar_acceso() {
         return 1
     fi
     if [[ -n "$(xpanel_panel_listens)" ]]; then
-        info "El bloque del panel ya existe en nginx; usa 9) Diagnosticar acceso al panel."
+        local p_actual codigo
+        p_actual="$(xpanel_url_port)"
+        codigo="$(xpanel_diag_curl "$p_actual")"
+        if [[ "$codigo" == 500* ]]; then
+            warn "El bloque existe pero el panel da HTTP 500 (permisos de Laravel)."
+            read -rp "¿Reparar permisos de storage/bootstrap y probar de nuevo? [s/N]: " r
+            [[ "$r" =~ ^[sS]$ ]] && xpanel_reparar_permisos_laravel "$p_actual" || info "Sin cambios."
+        else
+            info "El bloque del panel ya existe en nginx (prueba local: $codigo); usa 9) Diagnosticar acceso al panel."
+        fi
         return 0
     fi
     guardado="$(xpanel_port_file Xpanelport)"
@@ -2361,8 +2400,14 @@ xpanel_reparar_acceso() {
     if systemctl restart nginx; then
         sleep 1
         ok "Bloque del panel creado y nginx reiniciado."
-        echo "Prueba local: 127.0.0.1:$puerto/login -> $(xpanel_diag_curl "$puerto")"
-        ok "Panel: $(xpanel_url)"
+        local codigo; codigo="$(xpanel_diag_curl "$puerto")"
+        echo "Prueba local: 127.0.0.1:$puerto/login -> $codigo"
+        if [[ "$codigo" == 500* ]]; then
+            warn "El panel responde 500: reparo permisos de Laravel."
+            xpanel_reparar_permisos_laravel "$puerto"
+        else
+            ok "Panel: $(xpanel_url)"
+        fi
     else
         err "nginx no arrancó; revisa Ver logs > nginx. Respaldo: ${bak_destino:-sin archivo previo}"
         return 1
@@ -2502,7 +2547,14 @@ PYEOF
     # Puerto guardado y listen coinciden: ¿responde en local?
     local destino="${puerto_real:-$guardado}"
     if [[ "$destino" =~ ^[0-9]+$ ]] && ss -ltn 2>/dev/null | grep -q ":$destino "; then
-        ok "El puerto $destino coincide y algo escucha ahí; prueba local: $(xpanel_diag_curl "$destino")"
+        local codigo_diag; codigo_diag="$(xpanel_diag_curl "$destino")"
+        ok "El puerto $destino coincide y algo escucha ahí; prueba local: $codigo_diag"
+        if [[ "$codigo_diag" == 500* ]]; then
+            warn "HTTP 500: casi seguro permisos de Laravel (storage no escribible por www-data)."
+            read -rp "¿Reparar permisos de storage/bootstrap y probar de nuevo? [s/N]: " r
+            [[ "$r" =~ ^[sS]$ ]] && xpanel_reparar_permisos_laravel "$destino" || info "Sin cambios."
+            return
+        fi
         warn "Si en el navegador sigue sin cargar, el bloqueo es el firewall:"
         warn "el del servidor (ufw/iptables) o el del proveedor (OVH). Ofrezco abrirlo aquí:"
         read -rp "¿Abrir el puerto $destino en ufw/iptables de esta VPS? [s/N]: " r
@@ -2543,7 +2595,7 @@ xpanel_menu() {
             "7) Ver logs" \
             "8) Desinstalar panel" \
             "9) Diagnosticar acceso al panel" \
-            "10) Reparar acceso al panel (crear bloque nginx)"
+            "10) Reparar acceso al panel (bloque nginx / permisos 500)"
         read -rp "Elige: " op
         case "$op" in
             1) xpanel_install ;;
