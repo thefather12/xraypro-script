@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.24"
+XRAYPRO_VERSION="5.25"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -4694,7 +4694,8 @@ PY
 }
 
 
-# Genera par ML-KEM-768 para VLESS sin TLS con el binario Xray.
+# Genera par X25519 corto (74 caracteres) para VLESS sin TLS con el binario Xray.
+# El par ML-KEM-768 mide ~1610 caracteres y se corta al pegarlo en el Gen desde el teléfono.
 # Imprime "decryption<TAB>encryption" o nada si no soporta vlessenc.
 vlessenc_pair() {
     "$XRAY_BIN" vlessenc 2>/dev/null | python3 -c '
@@ -4702,7 +4703,7 @@ import sys, re
 txt = sys.stdin.read()
 pairs = re.findall(r"\"decryption\":\s*\"([^\"]+)\"\s*\n\s*\"encryption\":\s*\"([^\"]+)\"", txt)
 if pairs:
-    d, e = pairs[-1]
+    d, e = pairs[0]  # X25519 corto; pairs[-1] es ML-KEM-768 largo
     print(d + chr(9) + e)
 '
 }
@@ -4821,7 +4822,7 @@ create_inbound() {
         local pair; pair="$(vlessenc_pair)"
         if [[ -n "$pair" ]]; then
             IFS=$'\t' read -r vdec venc <<< "$pair"
-            ok "VLESS sin TLS: par ML-KEM generado automáticamente."
+            ok "VLESS sin TLS: cifrado corto generado automáticamente (74 caracteres, fácil de pegar en el Gen)."
         else
             warn "Tu Xray no soporta vlessenc: el VLESS sin TLS puede no conectar en apps nuevas. Actualiza el núcleo (Servicio > 3)."
         fi
@@ -4948,7 +4949,7 @@ for ib in data.get("inbounds", []):
     if ib["protocol"] == "vmess":
         settings = {"clients": clients}
     elif ib["protocol"] == "vless":
-        # Sin TLS va el decryption ML-KEM guardado; con TLS/Reality, none.
+        # Sin TLS va el decryption guardado (X25519 corto); con TLS/Reality, none.
         settings = {"clients": clients,
                     "decryption": ib.get("vlessDecryption") or "none"}
     elif ib["protocol"] == "trojan":
