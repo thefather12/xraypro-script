@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.31"
+XRAYPRO_VERSION="5.32"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1531,19 +1531,101 @@ xpanel_servicios() {  # start|stop|restart
     done
 }
 
+xpanel_puerto_ocupante() {  # puerto -> "proceso pid" segun ss
+    ss -ltnp 2>/dev/null | grep -E "[:.]$1[[:space:]]" | head -1 | \
+        sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 \2/p'
+}
+
+xpanel_reparar_nginx() {
+    local puerto_panel ocupante proc pid conf
+    puerto_panel="$(xpanel_url_port)"; puerto_panel="${puerto_panel:-8081}"
+    conf="$(xpanel_nginx_conf)"
+    info "Revisando quién ocupa los puertos 80, 443 y $puerto_panel..."
+    local pt
+    for pt in 80 443 "$puerto_panel"; do
+        ocupante="$(xpanel_puerto_ocupante "$pt")"
+        if [[ -n "$ocupante" ]]; then warn "Puerto $pt ocupado por: $ocupante"
+        else info "Puerto $pt libre."; fi
+    done
+    ocupante="$(xpanel_puerto_ocupante 80)"
+    proc="${ocupante%% *}"; pid="${ocupante##* }"
+    if [[ "$proc" == "nginx" ]]; then
+        info "El 80 ya lo tiene nginx; intento arrancar/reiniciar."
+        nginx -t && systemctl restart nginx && ok "nginx activo." || err "nginx no arrancó; revisa Ver logs > nginx."
+        return
+    fi
+    if [[ -n "$ocupante" ]]; then
+        case "$proc" in
+            apache2|httpd|x-ui|tx-ui|xray)
+                local svc="$proc"; [[ "$proc" == "httpd" ]] && svc="apache2"
+                [[ "$proc" == "x-ui" || "$proc" == "tx-ui" ]] && svc="x-ui"
+                warn "El puerto 80 lo ocupa $proc (pid $pid). El panel va en su puerto $puerto_panel,"
+                warn "pero nginx también quiere el 80 por su bloque por defecto."
+                read -rp "¿Apagar el servicio $svc para liberar el 80? [s/N]: " r
+                if [[ "$r" =~ ^[sS]$ ]]; then
+                    systemctl stop "$svc" 2>/dev/null && ok "$svc apagado." || warn "No pude apagar $svc."
+                fi
+                ;;
+            sshd|ssh)
+                err "El 80 lo ocupa SSH; no lo toco. Mueve el bloque por defecto de nginx."
+                ;;
+            *)
+                warn "El 80 lo ocupa $proc (pid $pid); no lo apago sin saber qué es."
+                ;;
+        esac
+    fi
+    # Si el 80 sigue ocupado y el panel va en otro puerto, mover el bloque
+    # por defecto (el que no es del panel) del 80 a un puerto libre.
+    if [[ -n "$(xpanel_puerto_ocupante 80)" && "$puerto_panel" != "80" && -n "$conf" ]]; then
+        local libre=8082
+        while [[ -n "$(xpanel_puerto_ocupante "$libre")" ]]; do libre=$((libre+1)); done
+        read -rp "¿Mover el bloque por defecto de nginx del 80 al $libre? [s/N]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+            cp "$conf" "$conf.xraypro-bak80"
+            python3 - "$conf" "$libre" <<'PYEOF'
+import re, sys
+conf, libre = sys.argv[1], sys.argv[2]
+txt = open(conf).read(); out = []; last = 0
+for m in re.finditer(r'server\s*\{', txt):
+    i = m.end(); depth = 1; j = i
+    while j < len(txt) and depth:
+        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+    bloque = txt[m.start():j]
+    if '/var/www/html/cp' not in bloque:
+        bloque = re.sub(r'listen\s+(\[::\]:)?80\b', r'listen \g<1>' + libre, bloque)
+        bloque = re.sub(r'listen\s+80\b', 'listen ' + libre, bloque)
+    out.append(txt[last:m.start()]); out.append(bloque); last = j
+out.append(txt[last:])
+open(conf, 'w').write(''.join(out))
+PYEOF
+            if nginx -t >/dev/null 2>&1; then ok "Bloque por defecto movido al $libre."
+            else cp "$conf.xraypro-bak80" "$conf"; err "La config quedó mal; restauré la anterior."; return; fi
+        fi
+    fi
+    if nginx -t; then
+        systemctl restart nginx && ok "nginx activo. Panel: $(xpanel_url)" \
+            || err "nginx no arrancó; revisa Ver logs > nginx."
+    else
+        err "nginx -t falló; no arranco nada. Revisa la config."
+    fi
+}
+
+
 xpanel_servicios_menu() {
     while true; do
         render_submenu cyan "SERVICIOS DEL PANEL XPANEL" \
             "1) Encender servicios (nginx, PHP, MariaDB)" \
             "2) Apagar servicios" \
             "3) Reiniciar servicios" \
-            "4) Ver estado y acceso"
+            "4) Ver estado y acceso" \
+            "5) Reparar nginx (puerto 80 ocupado)"
         read -rp "Elige: " op
         case "$op" in
             1) xpanel_servicios start ;;
             2) xpanel_servicios stop ;;
             3) xpanel_servicios restart ;;
             4) xpanel_estado ;;
+            5) xpanel_reparar_nginx ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
