@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.29"
+XRAYPRO_VERSION="5.30"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1331,8 +1331,9 @@ panel_ruta() {
     warn "Guarda esa dirección: sin la ruta secreta el panel no abre."
 }
 
-# ---------- panel alterno XPanel (Laravel + sing-box) ----------
-# XPanel NO reemplaza a TX-UI: es opción alterna. Instala nginx+MariaDB+PHP8.1
+# ---------- panel principal XPanel (Laravel + sing-box) ----------
+# XPanel es el panel principal (decisión de Antonio 2026-12-18); TX-UI queda
+# como panel anterior/alterno. Instala nginx+MariaDB+PHP8.1
 # y maneja usuarios SSH/sing-box; puede chocar en 80/443 con inbounds del
 # script. Los datos del modo script (BASE_DIR) no se tocan.
 XPANEL_INSTALL_URL="https://raw.githubusercontent.com/xpanel-cp/XPanel-SSH-User-Management/master/install.sh"
@@ -1400,8 +1401,15 @@ xpanel_install() {
     warn "XPanel es pesado: instala nginx, MariaDB y PHP 8.1, maneja sing-box (no Xray)"
     warn "y puede chocar en 80/443 con tus inbounds. Tus usuarios del script no se tocan."
     warn "Recomendado en VPS limpia o de prueba, no encima de tu OVH en producción."
+    if systemctl is-active --quiet x-ui 2>/dev/null; then
+        warn "TX-UI está corriendo: puede chocar en puertos (80/443/panel) con XPanel."
+        warn "Si algo choca, apaga TX-UI en Panel web > 2) Panel anterior TX-UI > Apagar."
+    fi
     read -rp "¿Instalar XPanel de todos modos? (s/N): " r
     [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado."; return; }
+    # Respaldo previo de config/datos del script (no se tocan, solo copia)
+    local bk="/root/xraypro-respaldo-antes-xpanel-$(date +%Y%m%d-%H%M%S).tar.gz"
+    if tar -czf "$bk" "$BASE_DIR" 2>/dev/null; then ok "Respaldo previo: $bk"; else warn "No se pudo crear el respaldo previo."; fi
     info "Descargando instalador oficial de XPanel..."
     if ! curl -Ls --max-time 120 -o /tmp/xpanel-install.sh "$XPANEL_INSTALL_URL"; then
         err "No se pudo descargar el instalador de XPanel."; return
@@ -1412,15 +1420,15 @@ xpanel_install() {
 }
 
 xpanel_estado() {
-    render_card cyan "PANEL XPANEL (alterno)" \
+    render_card cyan "PANEL XPANEL (principal)" \
         "Panel: $([[ -d /var/www/html/app ]] && echo instalado || echo 'no instalado')" \
         "CheckUser 89: $(systemctl is-active checkuser89 2>/dev/null)  $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" \
-        "Nota: XPanel maneja sing-box; TX-UI y el modo script siguen disponibles."
+        "Nota: XPanel es el panel principal; TX-UI queda como alterno y el modo script sigue disponible."
 }
 
 xpanel_menu() {
     while true; do
-        render_submenu cyan "PANEL XPANEL (alterno a TX-UI)" \
+        render_submenu cyan "PANEL XPANEL (principal)" \
             "1) Instalar XPanel + CheckUser 89" \
             "2) Solo instalar/reparar CheckUser 89" \
             "3) Ver estado" \
@@ -1435,23 +1443,36 @@ xpanel_menu() {
     done
 }
 
-panel_menu() {
+txui_menu() {
     while true; do
         local est; est="$(systemctl is-active x-ui 2>/dev/null)"
-        render_submenu cyan "PANEL WEB TX-UI" \
+        render_submenu cyan "PANEL ANTERIOR TX-UI (alterno)" \
             "Estado: $(marca_estado "$est")" \
-            "1) Instalar / actualizar panel" \
+            "1) Instalar / actualizar panel TX-UI" \
             "2) Encender (modo panel: TX-UI manda en Xray)" \
             "3) Apagar (modo script: XRAYPRO manda en Xray)" \
             "4) Ver estado y credenciales" \
             "5) Cambiar contraseña del panel" \
             "6) Activar HTTPS (certificado Let's Encrypt)" \
-            "7) Ruta secreta del panel (quita la alerta de seguridad)" \
-            "8) Panel alterno XPanel + CheckUser 89"
+            "7) Ruta secreta del panel (quita la alerta de seguridad)"
         read -rp "Elige: " op
         case "$op" in
             1) panel_install ;; 2) panel_encender ;; 3) panel_apagar ;;
-            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;; 7) panel_ruta ;; 8) xpanel_menu ;;
+            4) panel_estado ;; 5) panel_pass ;; 6) panel_https ;; 7) panel_ruta ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+panel_menu() {
+    while true; do
+        render_submenu cyan "PANEL WEB" \
+            "1) Panel principal XPanel + CheckUser 89" \
+            "2) Panel anterior TX-UI (alterno)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) xpanel_menu ;; 2) txui_menu ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
@@ -4259,7 +4280,7 @@ line(CYAN, "6) 🤖 Bot de Telegram")
 line(CYAN, "7) 🔄 Actualizar XRAYPRO")
 line(CYAN, "8) 🗑  Desinstalar XRAYPRO")
 line(CYAN, "9) ℹ  Ver versión")
-line(CYAN, "10) 🌐 Panel web TX-UI")
+line(CYAN, "10) 🌐 Panel web (XPanel)")
 bottom(CYAN)
 print(f"  {WHITE}0) Salir{OFF}")
 PY
