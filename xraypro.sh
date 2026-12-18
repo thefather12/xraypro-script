@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.34"
+XRAYPRO_VERSION="5.35"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2200,6 +2200,211 @@ xpanel_desinstalar() {
     ok "Panel XPanel desinstalado."
 }
 
+# Listen reales del bloque del panel en TODA la config de nginx:
+# lineas "archivo|puerto|ssl" (ssl = ssl|sin-ssl)
+xpanel_panel_listens() {
+    python3 - <<'PYEOF'
+import glob, os, re
+archivos = []
+for patron in ('/etc/nginx/sites-enabled/*', '/etc/nginx/sites-available/*',
+               '/etc/nginx/conf.d/*.conf', '/etc/nginx/nginx.conf'):
+    for f in sorted(glob.glob(patron)):
+        if os.path.isfile(f):
+            archivos.append(f)
+vistos = set()
+for conf in archivos:
+    try:
+        txt = open(conf).read()
+    except OSError:
+        continue
+    for m in re.finditer(r'server\s*\{', txt):
+        i = m.end(); depth = 1; j = i
+        while j < len(txt) and depth:
+            depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+        bloque = txt[m.start():j]
+        if '/var/www/html/cp' not in bloque:
+            continue
+        for lm in re.finditer(r'listen\s+(?:\[::\]:|[\d.]+:)?(\d+)(\s+ssl)?\s*;', bloque):
+            linea = '%s|%s|%s' % (conf, lm.group(1), 'ssl' if lm.group(2) else 'sin-ssl')
+            if linea not in vistos:
+                vistos.add(linea)
+                print(linea)
+PYEOF
+}
+
+xpanel_diag_curl() {  # puerto -> codigo HTTP local o "sin respuesta"
+    local puerto="$1" codigo
+    codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$puerto/login" 2>/dev/null)"
+    if [[ -z "$codigo" || "$codigo" == "000" ]]; then
+        codigo="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:$puerto/login" 2>/dev/null)"
+        if [[ -n "$codigo" && "$codigo" != "000" ]]; then
+            echo "$codigo (HTTPS)"; return
+        fi
+        echo "sin respuesta (nada escucha o rechaza)"
+    else
+        echo "$codigo (HTTP)"
+    fi
+}
+
+xpanel_diagnosticar_acceso() {
+    local p_env p_file p_url listens conf_real puerto_real ssl_real
+    p_env="$(xpanel_env_val PORT_PANEL)"
+    p_file="$(xpanel_port_file Xpanelport)"
+    p_url="$(xpanel_url_port)"
+    listens="$(xpanel_panel_listens)"
+    conf_real=""; puerto_real=""; ssl_real=""
+    if [[ -n "$listens" ]]; then
+        IFS='|' read -r conf_real puerto_real ssl_real <<< "$(echo "$listens" | head -1)"
+    fi
+
+    info "=== Diagnóstico de acceso al panel XPanel ==="
+    echo "Puerto guardado en xpanelport: ${p_file:-—}"
+    echo "Puerto guardado en .env (PORT_PANEL): ${p_env:-—}"
+    echo "Puerto que muestra la URL: ${p_url:-—}"
+    echo "URL mostrada: $(xpanel_url)"
+    echo
+    info "Listen reales del bloque del panel en la config de nginx:"
+    if [[ -n "$listens" ]]; then
+        local c p s
+        while IFS='|' read -r c p s; do
+            [[ -n "$p" ]] && echo "  - $c -> listen $p ($s)"
+        done <<< "$listens"
+    else
+        warn "  No encontré ningún bloque del panel (root /var/www/html/cp) en /etc/nginx."
+        warn "  Puede estar en un archivo no habilitado o la config fue reemplazada."
+    fi
+    echo
+    info "Puertos donde nginx escucha ahora mismo (ss):"
+    local ss_nginx
+    ss_nginx="$(ss -ltnp 2>/dev/null | grep '"nginx"' || true)"
+    if [[ -n "$ss_nginx" ]]; then echo "$ss_nginx" | sed 's/^/  /'
+    else warn "  nginx no aparece escuchando en ningún puerto (¿servicio caído?)."; fi
+    echo "Estado nginx: $(systemctl is-active nginx 2>/dev/null)"
+    echo
+    info "Prueba local dentro de la VPS (curl a 127.0.0.1):"
+    local probados=" " pt
+    for pt in "$p_url" "$p_file" "$p_env" "$puerto_real"; do
+        [[ "$pt" =~ ^[0-9]+$ ]] || continue
+        case "$probados" in *" $pt "*) continue ;; esac
+        probados="$probados$pt "
+        echo "  - 127.0.0.1:$pt/login -> $(xpanel_diag_curl "$pt")"
+    done
+    echo
+    info "Firewall local:"
+    if command -v ufw >/dev/null 2>&1; then
+        echo "  ufw: $(ufw status 2>/dev/null | head -1)"
+        [[ -n "$p_url" ]] && ufw status 2>/dev/null | grep -E "^$p_url(/tcp)?[[:space:]]" | sed 's/^/  /'
+    else
+        echo "  ufw: no instalado"
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        echo "  iptables INPUT: $(iptables -S INPUT 2>/dev/null | head -1)"
+    fi
+    echo
+
+    # --- Conclusión y corrección ofrecida ---
+    local guardado="${p_file:-$p_env}"
+    if [[ -z "$listens" ]]; then
+        err "Causa probable: nginx corre, pero su config activa no trae el bloque del panel;"
+        err "por eso el puerto ${guardado:-8081} rechaza la conexión."
+        warn "Reinstala el panel (opción 1) o revisa que sites-enabled apunte a la config del panel."
+        return
+    fi
+    if [[ -n "$guardado" && "$guardado" != "$puerto_real" ]]; then
+        warn "El puerto guardado ($guardado) NO coincide con el listen real del panel ($puerto_real en $conf_real)."
+        warn "Por eso la URL mostrada rechaza la conexión: nada escucha en el $guardado."
+        echo "  1) Usar el puerto real $puerto_real (actualizo xpanelport y .env, con respaldo)"
+        echo "  2) Poner nginx a escuchar en el puerto guardado $guardado (edito la config, con respaldo)"
+        echo "  0) No tocar nada"
+        read -rp "Elige: " r
+        case "$r" in
+            1)
+                [[ -f /var/www/xpanelport ]] && cp /var/www/xpanelport "/var/www/xpanelport.xraypro-bak-$(date +%Y%m%d-%H%M%S)"
+                [[ -f /var/www/html/app/.env ]] && cp /var/www/html/app/.env "/var/www/html/app/.env.xraypro-bak-$(date +%Y%m%d-%H%M%S)"
+                xpanel_set_port_file Xpanelport "$puerto_real"
+                [[ -f /var/www/html/app/.env ]] && sed -i "s|^PORT_PANEL=.*|PORT_PANEL=$puerto_real|" /var/www/html/app/.env
+                ssh_fw_open "$puerto_real" tcp
+                ok "Puerto guardado corregido a $puerto_real. Panel: $(xpanel_url)"
+                echo "Prueba local: 127.0.0.1:$puerto_real/login -> $(xpanel_diag_curl "$puerto_real")"
+                ;;
+            2)
+                if ss -ltn 2>/dev/null | grep -q ":$guardado "; then
+                    err "El puerto $guardado ya lo ocupa otro proceso; no edito nginx."
+                    return
+                fi
+                local bak_conf="$conf_real.xraypro-bak-$(date +%Y%m%d-%H%M%S)"; cp "$conf_real" "$bak_conf"
+                # xpanel_nginx_edit trabaja sobre la config por defecto; si el
+                # bloque real vive en otro archivo, editar ese directamente.
+                if [[ "$conf_real" == "$(xpanel_nginx_conf)" ]]; then
+                    xpanel_nginx_edit puerto "$guardado" || return
+                else
+                    python3 - "$conf_real" "$guardado" <<'PYEOF'
+import re, sys
+conf, puerto = sys.argv[1], sys.argv[2]
+txt = open(conf).read(); salida = None
+for m in re.finditer(r'server\s*\{', txt):
+    i = m.end(); depth = 1; j = i
+    while j < len(txt) and depth:
+        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+    bloque = txt[m.start():j]
+    if '/var/www/html/cp' not in bloque:
+        continue
+    nuevo = re.sub(r'(listen\s+(?:\[::\]:|[\d.]+:)?)\d+', r'\g<1>' + puerto, bloque, count=1)
+    salida = txt[:m.start()] + nuevo + txt[j:]
+    break
+if salida is None:
+    sys.exit(1)
+open(conf, 'w').write(salida)
+PYEOF
+                    if [[ $? -ne 0 ]] || ! nginx -t >/dev/null 2>&1; then
+                        cp "$bak_conf" "$conf_real" 2>/dev/null || true
+                        err "La config quedó mal; revisa el respaldo junto a $conf_real."
+                        return
+                    fi
+                    systemctl restart nginx 2>/dev/null || true
+                fi
+                ssh_fw_open "$guardado" tcp
+                sleep 1
+                ok "nginx ahora escucha en el $guardado. Panel: $(xpanel_url)"
+                echo "Prueba local: 127.0.0.1:$guardado/login -> $(xpanel_diag_curl "$guardado")"
+                ;;
+            *) info "Sin cambios." ;;
+        esac
+        return
+    fi
+
+    # Puerto guardado y listen coinciden: ¿responde en local?
+    local destino="${puerto_real:-$guardado}"
+    if [[ "$destino" =~ ^[0-9]+$ ]] && ss -ltn 2>/dev/null | grep -q ":$destino "; then
+        ok "El puerto $destino coincide y algo escucha ahí; prueba local: $(xpanel_diag_curl "$destino")"
+        warn "Si en el navegador sigue sin cargar, el bloqueo es el firewall:"
+        warn "el del servidor (ufw/iptables) o el del proveedor (OVH). Ofrezco abrirlo aquí:"
+        read -rp "¿Abrir el puerto $destino en ufw/iptables de esta VPS? [s/N]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+            ssh_fw_open "$destino" tcp
+            if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+                ufw allow "$destino/tcp" >/dev/null 2>&1 && ok "ufw: puerto $destino abierto."
+            fi
+            if command -v iptables >/dev/null 2>&1; then
+                iptables -C INPUT -p tcp --dport "$destino" -j ACCEPT 2>/dev/null \
+                    || iptables -I INPUT -p tcp --dport "$destino" -j ACCEPT 2>/dev/null
+                ok "iptables: regla ACCEPT para el puerto $destino."
+            fi
+            warn "Si aún no abre desde fuera, revisa el firewall de OVH para el puerto $destino."
+        fi
+    else
+        err "El listen del panel es $destino pero nada escucha ahí: nginx no cargó ese bloque."
+        warn "Revisa: sites-enabled debe incluir $conf_real y nginx -t debe pasar."
+        nginx -t 2>&1 | sed 's/^/  /'
+        read -rp "¿Reiniciar nginx ahora? [s/N]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+            systemctl restart nginx 2>/dev/null \
+                && ok "nginx reiniciado. Prueba local: $(xpanel_diag_curl "$destino")" \
+                || err "nginx no arrancó; revisa Ver logs > nginx."
+        fi
+    fi
+}
+
 xpanel_menu() {
     while true; do
         render_submenu cyan "PANEL XPANEL (principal)" \
@@ -2210,7 +2415,8 @@ xpanel_menu() {
             "5) SSL del panel (Let's Encrypt / autofirmado)" \
             "6) CheckUser V2Ray 89" \
             "7) Ver logs" \
-            "8) Desinstalar panel"
+            "8) Desinstalar panel" \
+            "9) Diagnosticar acceso al panel"
         read -rp "Elige: " op
         case "$op" in
             1) xpanel_install ;;
@@ -2221,6 +2427,7 @@ xpanel_menu() {
             6) xpanel_checkuser_menu ;;
             7) xpanel_logs_menu ;;
             8) xpanel_desinstalar ;;
+            9) xpanel_diagnosticar_acceso ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
