@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.41"
+XRAYPRO_VERSION="5.42"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2899,6 +2899,57 @@ EOF
     fi
 }
 
+# Asegura pdo_sqlite en la versión PHP que realmente sirve FPM (socket),
+# no solo el metapaquete genérico: en el OVH php-sqlite3 no cubría php8.1-fpm
+# y /login daba 500 "could not find driver".
+turbo_php_sqlite_asegurar() {
+    local sock php_u ver phpbin
+    sock="$(xpanel_php_sock)"                       # /run/php/php8.1-fpm.sock
+    ver="$(printf '%s' "$sock" | grep -oE 'php[0-9]+\.[0-9]+' | head -1 | sed 's/php//')"
+    php_u="$(xpanel_php_unit)"
+    [[ -z "$ver" && -n "$php_u" ]] && ver="$(printf '%s' "$php_u" | grep -oE '[0-9]+\.[0-9]+' | head -1)"
+    [[ -z "$ver" ]] && ver="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null)"
+    [[ -n "$php_u" ]] || php_u="php${ver}-fpm"
+    phpbin="$(command -v "php${ver}" || command -v php || echo /usr/bin/php)"
+
+    _tp_sqlite_ok() {
+        "$phpbin" -r 'exit((extension_loaded("pdo_sqlite") && in_array("sqlite", PDO::getAvailableDrivers(), true)) ? 0 : 1);' 2>/dev/null \
+            && { [[ ! -d "/etc/php/${ver}/fpm/conf.d" ]] || ls "/etc/php/${ver}/fpm/conf.d/"*pdo_sqlite* >/dev/null 2>&1; }
+    }
+    if _tp_sqlite_ok; then
+        ok "PHP ${ver} con pdo_sqlite verificado (FPM ${php_u})."
+        return 0
+    fi
+    warn "Falta pdo_sqlite en PHP ${ver} (FPM ${php_u}); lo instalo ahora..."
+    apt-get update -y >/dev/null 2>&1 || true
+    ssh_apt "php${ver}-sqlite3"
+    ssh_apt php-sqlite3
+    if ! _tp_sqlite_ok; then
+        # El paquete puede figurar instalado pero la extensión no cargar:
+        # habilitarla en FPM/CLI y, si sigue, reinstalar el paquete de la versión.
+        if command -v phpenmod >/dev/null 2>&1; then
+            phpenmod -v "$ver" -s fpm pdo_sqlite sqlite3 >/dev/null 2>&1 || true
+            phpenmod -v "$ver" -s cli pdo_sqlite sqlite3 >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! _tp_sqlite_ok; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "php${ver}-sqlite3" >/dev/null 2>&1 || true
+        if command -v phpenmod >/dev/null 2>&1; then
+            phpenmod -v "$ver" -s fpm pdo_sqlite sqlite3 >/dev/null 2>&1 || true
+            phpenmod -v "$ver" -s cli pdo_sqlite sqlite3 >/dev/null 2>&1 || true
+        fi
+    fi
+    systemctl restart "$php_u" >/dev/null 2>&1 || systemctl restart php-fpm >/dev/null 2>&1 || true
+    sleep 1
+    if _tp_sqlite_ok; then
+        ok "pdo_sqlite instalado y verificado en PHP ${ver}; FPM reiniciado."
+        return 0
+    fi
+    err "pdo_sqlite sigue sin cargar en PHP ${ver}. Revisa: apt install php${ver}-sqlite3 && phpenmod -v ${ver} pdo_sqlite"
+    "$phpbin" -m 2>/dev/null | grep -i -E 'pdo|sqlite' | sed 's/^/  /'
+    return 1
+}
+
 turbo_install() {
     local actual puerto libre ocupante r f usuario grupo php_u
     actual="$(turbo_port)"
@@ -2930,6 +2981,8 @@ turbo_install() {
         || { err "nginx o PHP no quedaron instalados; revisa apt."; return; }
     php_u="$(xpanel_php_unit)"
     systemctl enable --now nginx cron ${php_u:+"$php_u"} >/dev/null 2>&1 || true
+    # Sin pdo_sqlite en el FPM real el panel da 500: instalar/verificar antes.
+    turbo_php_sqlite_asegurar || return
 
     info "Descargando TURBO PANEL desde el repo (turbopanel/)..."
     turbo_fetch || return

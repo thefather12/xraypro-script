@@ -12,8 +12,16 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y nginx php-fpm php-sqlite3 curl sqlite3 cron
 PHPV=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
+# pdo_sqlite debe ser de ESTA versión (el metapaquete genérico puede no cubrirla)
+apt-get install -y "php${PHPV}-sqlite3" || true
+if command -v phpenmod >/dev/null; then
+  phpenmod -v "$PHPV" -s fpm pdo_sqlite sqlite3 || true
+  phpenmod -v "$PHPV" -s cli pdo_sqlite sqlite3 || true
+fi
+php -r 'exit((extension_loaded("pdo_sqlite") && in_array("sqlite", PDO::getAvailableDrivers(), true)) ? 0 : 1);'   || { echo "ERROR: pdo_sqlite no carga en PHP ${PHPV}; instala php${PHPV}-sqlite3"; exit 1; }
 SOCK="/run/php/php${PHPV}-fpm.sock"
 systemctl enable --now "php${PHPV}-fpm" nginx cron
+systemctl restart "php${PHPV}-fpm" || true
 
 mkdir -p "$DEST/data"
 cp "$SRC/index.php" "$SRC/lib.php" "$SRC/checkuser.php" "$SRC/apply-ssh.php" "$DEST/"
