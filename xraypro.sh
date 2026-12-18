@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.26"
+XRAYPRO_VERSION="5.27"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -393,7 +393,8 @@ def user_link(data, ib, c):
         v = {"v": "2", "ps": c["name"], "add": addr, "port": str(ib["port"]),
              "id": c["uuid"], "aid": "0", "scy": "auto", "net": net,
              "type": "none", "host": host, "path": path,
-             "tls": "tls" if sec == "tls" else "", "sni": addr if sec == "tls" else ""}
+             "tls": "tls" if sec == "tls" else "", "sni": addr if sec == "tls" else "",
+         "fp": "chrome" if sec == "tls" else "", "allowInsecure": "1" if sec == "tls" else ""}
         return "vmess://" + base64.b64encode(json.dumps(v).encode()).decode()
     if proto == "vless":
         q = f"encryption=none&type={net}&host={host}&path={path}"
@@ -404,7 +405,7 @@ def user_link(data, ib, c):
             if net == "tcp":
                 q += "&flow=xtls-rprx-vision"
         elif sec == "tls":
-            q += f"&security=tls&sni={addr}"
+            q += f"&security=tls&sni={addr}&fp=chrome&allowInsecure=1"
         return f"vless://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}"
     if proto == "trojan":
         q = f"type={net}&host={host}&path={path}"
@@ -413,7 +414,7 @@ def user_link(data, ib, c):
             q += (f"&security=reality&sni={dest.rsplit(':',1)[0]}&fp=chrome"
                   f"&pbk={ib.get('realityPublicKey','')}&sid={ib.get('realityShortId','')}")
         elif sec == "tls":
-            q += f"&security=tls&sni={addr}"
+            q += f"&security=tls&sni={addr}&fp=chrome&allowInsecure=1"
         return f"trojan://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}"
     if proto == "shadowsocks":
         userinfo = base64.urlsafe_b64encode(
@@ -4635,10 +4636,12 @@ apply_config() {
         warn "Modo panel activo: el panel TX-UI manda en Xray. El script no toca la configuración."
         return 0
     fi
+    cp "$XRAY_CONF" "$XRAY_CONF.bak" 2>/dev/null || true
     gen_config
     if ! "$XRAY_BIN" run -test -config "$XRAY_CONF" >/dev/null 2>&1; then
-        err "La configuración generada no pasó la prueba de Xray. No se aplicó."
+        err "La configuración generada no pasó la prueba de Xray. Se restauró la anterior."
         "$XRAY_BIN" run -test -config "$XRAY_CONF" 2>&1 | tail -5
+        cp "$XRAY_CONF.bak" "$XRAY_CONF" 2>/dev/null || true
         return 1
     fi
     systemctl restart xray
@@ -4709,15 +4712,26 @@ if pairs:
 }
 
 # Inbounds predefinidos ordenados: VMess/VLESS/Trojan en WS, XHTTP y TCP-TLS.
+preset_tags() { echo "vmess-ws vmess-xhttp vmess-tcp-tls vless-ws vless-xhttp vless-tcp-tls trojan-ws trojan-xhttp trojan-tcp-tls"; }
+
 create_preset_inbounds() {
     read -rp "Puerto inicial [10001]: " base; base="${base:-10001}"
     local pair dec="" enc=""
     pair="$(vlessenc_pair)"
-    if [[ -n "$pair" ]]; then IFS=$'\t' read -r dec enc <<< "$pair"; fi
+    if [[ -n "$pair" ]]; then IFS=$'	' read -r dec enc <<< "$pair"; fi
+    # Puertos ya escuchando en el sistema (no solo en los datos): se omiten.
+    local ocupados; ocupados="$(ss -tlnH 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -un | tr '
+' ',' )"
+    # TLS solo si se puede generar el certificado autofirmado.
+    local hay_tls=1
+    command -v openssl >/dev/null 2>&1 || hay_tls=0
+    cp "$DATA_FILE" "$DATA_FILE.bak" 2>/dev/null || true
     local result
-    result="$(python3 - "$DATA_FILE" "$base" "$dec" "$enc" <<'PY'
+    result="$(python3 - "$DATA_FILE" "$base" "$dec" "$enc" "$ocupados" "$hay_tls" <<'PY'
 import json, sys
 f, base, dec, enc = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+ocupados = {int(x) for x in sys.argv[5].split(",") if x.isdigit()}
+hay_tls = sys.argv[6] == "1"
 data = json.load(open(f))
 ports = {ib["port"] for ib in data["inbounds"]}
 tags = {ib["tag"] for ib in data["inbounds"]}
@@ -4726,29 +4740,160 @@ for proto, path in (("vmess","/vmess"),("vless","/vless"),("trojan","/trojan")):
     defs.append((proto, "ws", "none", path))
     defs.append((proto, "xhttp", "none", "/xhttp" if proto=="vless" else "/xhttp-"+proto))
     defs.append((proto, "tcp", "tls", "/"))
-created = []
+created, skipped = [], []
 for i, (proto, net, sec, path) in enumerate(defs):
     port = base + i
     tag = f"{proto}-{net}" + ("-tls" if sec == "tls" else "")
+    if sec == "tls" and not hay_tls:
+        skipped.append(f"{tag} :{port} (sin certificado, omitido)"); continue
     if port in ports or tag in tags:
-        continue
+        skipped.append(f"{tag} :{port} (ya existe, omitido)"); continue
+    if port in ocupados:
+        skipped.append(f"{tag} :{port} (puerto ocupado, omitido)"); continue
     ib = {"tag": tag, "protocol": proto, "network": net, "port": port,
           "host": "", "path": path, "mode": "auto", "padding": "default",
-          "clients": [], "security": sec}
+          "clients": [], "security": sec, "preset": True, "enable": True}
     if proto == "vless" and sec == "none" and dec:
         ib["vlessDecryption"] = dec; ib["vlessEncryption"] = enc
     data["inbounds"].append(ib); created.append(f"{tag} :{port}")
 json.dump(data, open(f, "w"), indent=2)
-print("\n".join(created) if created else "NINGUNO")
+print(chr(10).join(created) if created else "NINGUNO")
+for x in skipped: print("OMITIDO " + x)
 PY
 )"
-    if [[ "$result" == "NINGUNO" ]]; then
-        warn "No se creó ninguno: esos puertos/nombres ya existen."
+    echo "$result" | grep "^OMITIDO" | sed 's/^OMITIDO /  Omitido: /' || true
+    if [[ "$(echo "$result" | head -1)" == "NINGUNO" ]]; then
+        warn "No se creó ninguno: puertos ocupados o ya existen."
         return
     fi
-    ok "Inbounds predefinidos creados:"
-    echo "$result"
+    if apply_config; then
+        ok "Inbounds predefinidos creados:"
+        echo "$result" | grep -v "^OMITIDO"
+    else
+        err "La config no validó; se restauraron los datos anteriores."
+        cp "$DATA_FILE.bak" "$DATA_FILE" 2>/dev/null || true
+        apply_config
+    fi
+}
+
+preset_estado() {
+    python3 - "$DATA_FILE" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+tags = "vmess-ws vmess-xhttp vmess-tcp-tls vless-ws vless-xhttp vless-tcp-tls trojan-ws trojan-xhttp trojan-tcp-tls".split()
+print()
+for t in tags:
+    ib = next((x for x in data["inbounds"] if x["tag"] == t), None)
+    if not ib:
+        print(f"  {t:<16} no creado")
+    else:
+        est = "activo" if ib.get("enable", True) else "APAGADO"
+        print(f"  {t:<16} :{ib['port']:<6} {est}  usuarios: {len(ib.get('clients',[]))}")
+PY
+    systemctl is-active --quiet xray 2>/dev/null && ok "Xray activo." || err "Xray APAGADO. Usa la opción Reparar."
+}
+
+# Elige un predefinido existente; imprime su tag.
+preset_pick() {
+    local tags; tags="$(preset_tags)"
+    python3 - "$DATA_FILE" $tags <<'PY' >&2
+import json, sys
+data = json.load(open(sys.argv[1])); tags = sys.argv[2:]
+for i, t in enumerate(tags, 1):
+    ib = next((x for x in data["inbounds"] if x["tag"] == t), None)
+    est = "no creado" if not ib else (f":{ib['port']} " + ("activo" if ib.get("enable", True) else "APAGADO"))
+    print(f"  {i}) {t:<16} {est}")
+PY
+    local op; read -rp "Elige protocolo: " op
+    local i=1 t
+    for t in $tags; do [[ "$op" == "$i" ]] && { echo "$t"; return; }; i=$((i+1)); done
+}
+
+preset_modificar_puerto() {
+    local tag; tag="$(preset_pick)"; [[ -z "$tag" ]] && { err "Opción no válida."; return; }
+    read -rp "Nuevo puerto para $tag: " np
+    [[ "$np" =~ ^[0-9]+$ ]] || { err "Puerto no válido."; return; }
+    if ss -tlnH 2>/dev/null | awk '{print $4}' | sed 's/.*://' | grep -qx "$np"; then
+        err "El puerto $np ya está ocupado en el sistema. No se cambió nada."; return
+    fi
+    cp "$DATA_FILE" "$DATA_FILE.bak" 2>/dev/null || true
+    python3 - "$DATA_FILE" "$tag" "$np" <<'PY' || { err "Ese puerto ya lo usa otro inbound."; cp "$DATA_FILE.bak" "$DATA_FILE"; return; }
+import json, sys
+f, tag, np = sys.argv[1], sys.argv[2], int(sys.argv[3])
+data = json.load(open(f))
+if any(ib["port"] == np and ib["tag"] != tag for ib in data["inbounds"]):
+    sys.exit(1)
+for ib in data["inbounds"]:
+    if ib["tag"] == tag: ib["port"] = np
+json.dump(data, open(f, "w"), indent=2)
+PY
+    apply_config || { cp "$DATA_FILE.bak" "$DATA_FILE"; apply_config; }
+}
+
+preset_toggle() {
+    local tag; tag="$(preset_pick)"; [[ -z "$tag" ]] && { err "Opción no válida."; return; }
+    python3 - "$DATA_FILE" "$tag" <<'PY'
+import json, sys
+f, tag = sys.argv[1], sys.argv[2]
+data = json.load(open(f))
+for ib in data["inbounds"]:
+    if ib["tag"] == tag:
+        ib["enable"] = not ib.get("enable", True)
+        print("activo" if ib["enable"] else "APAGADO")
+json.dump(data, open(f, "w"), indent=2)
+PY
     apply_config
+}
+
+preset_apagar_todos() {
+    read -rp "¿Apagar TODOS los predefinidos y usar solo tus inbounds? (s/n): " c
+    [[ "$c" == "s" ]] || return
+    python3 - "$DATA_FILE" $(preset_tags) <<'PY'
+import json, sys
+f, tags = sys.argv[1], set(sys.argv[2:])
+data = json.load(open(f))
+for ib in data["inbounds"]:
+    if ib["tag"] in tags or ib.get("preset"):
+        ib["enable"] = False
+json.dump(data, open(f, "w"), indent=2)
+PY
+    apply_config && ok "Predefinidos apagados. Solo quedan tus inbounds."
+}
+
+preset_reparar() {
+    warn "Reparando: se apagan los predefinidos y se reaplica la config validada."
+    python3 - "$DATA_FILE" $(preset_tags) <<'PY'
+import json, sys
+f, tags = sys.argv[1], set(sys.argv[2:])
+data = json.load(open(f))
+for ib in data["inbounds"]:
+    if ib["tag"] in tags or ib.get("preset"):
+        ib["enable"] = False
+json.dump(data, open(f, "w"), indent=2)
+PY
+    if apply_config; then
+        systemctl is-active --quiet xray 2>/dev/null && ok "Xray encendido otra vez, sin predefinidos." || err "Xray sigue apagado; revisa: journalctl -u xray -n 20"
+    fi
+}
+
+submenu_predefinidos() {
+    while true; do
+        render_submenu yellow "INBOUNDS PREDEFINIDOS" \
+            "1) Ver estado" \
+            "2) Crear predefinidos" \
+            "3) Modificar puerto de un protocolo" \
+            "4) Encender / apagar un protocolo" \
+            "5) Apagar TODOS (usar solo mis inbounds)" \
+            "6) Reparar Xray (apaga predefinidos)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) preset_estado ;; 2) create_preset_inbounds ;;
+            3) preset_modificar_puerto ;; 4) preset_toggle ;;
+            5) preset_apagar_todos ;; 6) preset_reparar ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
 }
 
 create_inbound() {
@@ -4932,6 +5077,8 @@ data = json.load(open(sys.argv[1]))
 now = time.time()
 inbounds = []
 for ib in data.get("inbounds", []):
+    if not ib.get("enable", True):
+        continue
     clients = []
     for c in ib.get("clients", []):
         if not c.get("enable", True):
@@ -5156,7 +5303,8 @@ if proto == "vmess":
     v = {"v": "2", "ps": c["name"], "add": addr, "port": str(ib["port"]),
          "id": c["uuid"], "aid": "0", "scy": "auto", "net": net,
          "type": "none", "host": host, "path": path,
-         "tls": "tls" if sec == "tls" else "", "sni": addr if sec == "tls" else ""}
+         "tls": "tls" if sec == "tls" else "", "sni": addr if sec == "tls" else "",
+         "fp": "chrome" if sec == "tls" else "", "allowInsecure": "1" if sec == "tls" else ""}
     print("vmess://" + base64.b64encode(json.dumps(v).encode()).decode())
 elif proto in ("vless", "trojan"):
     q = f"type={net}&host={host}&path={path}"
@@ -5169,7 +5317,7 @@ elif proto in ("vless", "trojan"):
         if proto == "vless" and net == "tcp":
             q += "&flow=xtls-rprx-vision"
     elif sec == "tls":
-        q += f"&security=tls&sni={addr}"
+        q += f"&security=tls&sni={addr}&fp=chrome&allowInsecure=1"
     print(f"{proto}://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}")
 elif proto == "shadowsocks":
     userinfo = base64.urlsafe_b64encode(
@@ -5370,11 +5518,11 @@ submenu_inbounds() {
             "1) Crear inbound" \
             "2) Listar inbounds" \
             "3) Borrar inbound" \
-            "4) Crear inbounds predefinidos (VMess/VLESS/Trojan)"
+            "4) Inbounds predefinidos"
         read -rp "Elige: " op
         case "$op" in
             1) create_inbound ;; 2) list_inbounds ;; 3) delete_inbound ;;
-            4) create_preset_inbounds ;;
+            4) submenu_predefinidos ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
     done
