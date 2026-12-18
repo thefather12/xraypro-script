@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.32"
+XRAYPRO_VERSION="5.33"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1536,6 +1536,90 @@ xpanel_puerto_ocupante() {  # puerto -> "proceso pid" segun ss
         sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 \2/p'
 }
 
+xpanel_puerto_ocupantes() {  # puerto -> lineas "proceso pid" (todos, v4 y v6)
+    ss -ltnp 2>/dev/null | awk -v suf=":$1" '$4 ~ suf"$"' | \
+        grep -oE '\("[^"]+",pid=[0-9]+' | \
+        sed -E 's/\("([^"]+)",pid=([0-9]+)/\1 \2/' | sort -u
+}
+
+xpanel_servicio_de_cgroup() {  # texto de /proc/<pid>/cgroup -> unidad sin .service
+    echo "$1" | grep -oE '[^/[:space:]]+\.service' | tail -1 | sed 's/\.service$//'
+}
+
+# Servicio seguro de pausar unos segundos para liberar el 80, o vacio si no.
+# Nunca SSH; nginx se maneja aparte (solo si es el del panel y esta activo).
+xpanel_servicio_pausable() {  # proceso servicio_cgroup
+    local proc="$1" svc="$2"
+    case "$proc" in ssh|sshd|nginx) return ;; esac
+    case "$svc" in ssh|sshd|nginx) return ;; esac
+    case "$svc" in
+        systemd-*|dbus|mariadb|mysql|php*-fpm) return ;;
+    esac
+    if [[ -n "$svc" ]]; then
+        case "$svc" in
+            apache2|httpd|xray|x-ui|tx-ui|sing-box|haproxy|caddy|lighttpd|checkuser89|xraypro-*)
+                echo "$svc" ;;
+            *)
+                # Binario conocido bajo una unidad con otro nombre: pausar y
+                # restaurar esa unidad es lo mismo; el usuario lo confirma.
+                case "$proc" in
+                    apache2|httpd|xray|x-ui|tx-ui|sing-box|haproxy|caddy|lighttpd)
+                        echo "$svc" ;;
+                esac ;;
+        esac
+        return
+    fi
+    case "$proc" in
+        apache2|httpd) echo apache2 ;;
+        xray) echo xray ;;
+        x-ui|tx-ui) echo "$proc" ;;
+        sing-box|haproxy|caddy|lighttpd) echo "$proc" ;;
+    esac
+}
+
+# ¿Algún bloque server escucha en el 80? alcance: default|panel|cualquiera
+xpanel_nginx_escucha_80() {  # conf alcance
+    [[ -n "$1" && -f "$1" ]] || return 1
+    python3 - "$1" "$2" <<'PYEOF'
+import re, sys
+txt = open(sys.argv[1]).read(); alcance = sys.argv[2]
+for m in re.finditer(r'server\s*\{', txt):
+    i = m.end(); depth = 1; j = i
+    while j < len(txt) and depth:
+        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+    bloque = txt[m.start():j]
+    es_panel = '/var/www/html/cp' in bloque
+    if alcance == 'default' and es_panel: continue
+    if alcance == 'panel' and not es_panel: continue
+    if re.search(r'listen\s+(\[::\]:)?80\b', bloque):
+        sys.exit(0)
+sys.exit(1)
+PYEOF
+}
+
+# Mueve el bloque por defecto (no el del panel) del 80 a un puerto libre.
+xpanel_mover_bloque_default() {  # conf puerto_libre
+    cp "$1" "$1.xraypro-bak80"
+    python3 - "$1" "$2" <<'PYEOF'
+import re, sys
+conf, libre = sys.argv[1], sys.argv[2]
+txt = open(conf).read(); out = []; last = 0
+for m in re.finditer(r'server\s*\{', txt):
+    i = m.end(); depth = 1; j = i
+    while j < len(txt) and depth:
+        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+    bloque = txt[m.start():j]
+    if '/var/www/html/cp' not in bloque:
+        bloque = re.sub(r'listen\s+(\[::\]:)?80\b', r'listen \g<1>' + libre, bloque)
+        bloque = re.sub(r'listen\s+80\b', 'listen ' + libre, bloque)
+    out.append(txt[last:m.start()]); out.append(bloque); last = j
+out.append(txt[last:])
+open(conf, 'w').write(''.join(out))
+PYEOF
+    if nginx -t >/dev/null 2>&1; then ok "Bloque por defecto movido al $2."
+    else cp "$1.xraypro-bak80" "$1"; err "La config quedó mal; restauré la anterior."; return 1; fi
+}
+
 xpanel_reparar_nginx() {
     local puerto_panel ocupante proc pid conf
     puerto_panel="$(xpanel_url_port)"; puerto_panel="${puerto_panel:-8081}"
@@ -1581,25 +1665,7 @@ xpanel_reparar_nginx() {
         while [[ -n "$(xpanel_puerto_ocupante "$libre")" ]]; do libre=$((libre+1)); done
         read -rp "¿Mover el bloque por defecto de nginx del 80 al $libre? [s/N]: " r
         if [[ "$r" =~ ^[sS]$ ]]; then
-            cp "$conf" "$conf.xraypro-bak80"
-            python3 - "$conf" "$libre" <<'PYEOF'
-import re, sys
-conf, libre = sys.argv[1], sys.argv[2]
-txt = open(conf).read(); out = []; last = 0
-for m in re.finditer(r'server\s*\{', txt):
-    i = m.end(); depth = 1; j = i
-    while j < len(txt) and depth:
-        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
-    bloque = txt[m.start():j]
-    if '/var/www/html/cp' not in bloque:
-        bloque = re.sub(r'listen\s+(\[::\]:)?80\b', r'listen \g<1>' + libre, bloque)
-        bloque = re.sub(r'listen\s+80\b', 'listen ' + libre, bloque)
-    out.append(txt[last:m.start()]); out.append(bloque); last = j
-out.append(txt[last:])
-open(conf, 'w').write(''.join(out))
-PYEOF
-            if nginx -t >/dev/null 2>&1; then ok "Bloque por defecto movido al $libre."
-            else cp "$conf.xraypro-bak80" "$conf"; err "La config quedó mal; restauré la anterior."; return; fi
+            xpanel_mover_bloque_default "$conf" "$libre" || return
         fi
     fi
     if nginx -t; then
@@ -1673,7 +1739,11 @@ PYEOF
         err "La config de nginx quedó mal; restauré la anterior."
         return 1
     fi
-    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
+    # Con "sin-arrancar" solo edita y valida; quien llama arranca nginx
+    # después de restaurar el servicio que ocupaba el puerto 80.
+    if [[ "${4:-}" != "sin-arrancar" ]]; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
+    fi
 }
 
 xpanel_set_port_file() {  # clave valor en /var/www/xpanelport
@@ -1702,40 +1772,235 @@ xpanel_cambiar_puerto() {
     xpanel_estado
 }
 
-xpanel_ssl_aplicar() {  # cert key dominio
-    xpanel_nginx_edit ssl "$1" "$2" || return 1
+xpanel_ssl_aplicar() {  # cert key dominio [sin-arrancar]
+    xpanel_nginx_edit ssl "$1" "$2" "${4:-}" || return 1
     xpanel_set_port_file DomainPanel "$3"
     xpanel_set_port_file SSLPanel "True"
     local puerto; puerto="$(xpanel_url_port)"
     [[ -n "$puerto" ]] && ssh_fw_open "$puerto" tcp
-    sleep 1
-    ok "SSL activo en el panel: $(xpanel_url)"
+    if [[ "${4:-}" != "sin-arrancar" ]]; then
+        sleep 1
+        ok "SSL activo en el panel: $(xpanel_url)"
+    fi
 }
 
-xpanel_ssl_letsencrypt() {
-    local dominio_def dominio
-    dominio_def="$(xpanel_port_file DomainPanel)"
-    [[ -z "$dominio_def" ]] && dominio_def="$(py_get domain 2>/dev/null)"
-    read -rp "Dominio que apunta a esta VPS [$dominio_def]: " dominio
-    dominio="${dominio:-$dominio_def}"
-    [[ -n "$dominio" ]] || { err "Escribe el dominio."; return; }
-    ssh_apt certbot
-    info "Pidiendo el certificado (nginx se pausa unos segundos)..."
-    systemctl stop nginx 2>/dev/null || true
-    certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
-    local rc=$?
-    systemctl start nginx 2>/dev/null || true
-    if [[ $rc -ne 0 || ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]]; then
-        err "No se pudo obtener el certificado. Revisa que $dominio apunte a esta VPS y que el puerto 80 esté libre."
-        return
+# Servicios pausados por el flujo SSL; el trap los restaura siempre.
+XPANEL_SSL_PAUSADOS=()
+XPANEL_SSL_NGINX_PAUSADO=0
+
+xpanel_ssl_restaurar() {
+    local svc
+    for svc in "${XPANEL_SSL_PAUSADOS[@]:-}"; do
+        [[ -n "$svc" ]] || continue
+        info "Restaurando el servicio $svc..."
+        systemctl start "$svc" 2>/dev/null \
+            && ok "$svc restaurado." \
+            || warn "No pude restaurar $svc; enciéndelo con: systemctl start $svc"
+    done
+    XPANEL_SSL_PAUSADOS=()
+    if [[ "$XPANEL_SSL_NGINX_PAUSADO" == "1" ]]; then
+        XPANEL_SSL_NGINX_PAUSADO=0
+        systemctl start nginx 2>/dev/null || true
     fi
-    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+}
+
+xpanel_ssl_arrancar_nginx() {
+    if ! nginx -t; then
+        err "nginx -t falló; no arranco nginx. Revisa la config (Servicios > 5 Reparar nginx)."
+        return 1
+    fi
+    if systemctl restart nginx 2>/dev/null && systemctl is-active --quiet nginx; then
+        ok "nginx activo. Panel: $(xpanel_url)"
+    else
+        err "nginx no arrancó (¿sigue el choque en el puerto 80?)."
+        err "Prueba Servicios del panel > 5) Reparar nginx y revisa Ver logs > nginx."
+        return 1
+    fi
+}
+
+# Hooks de renovación: certbot standalone necesita el 80 libre también al
+# renovar, así que se pausa/restaura lo mismo que en la emisión.
+xpanel_ssl_hooks_renovacion() {  # nginx_en_80(0/1) servicio...
+    local nginx80="$1"; shift
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy \
+             /etc/letsencrypt/renewal-hooks/pre \
+             /etc/letsencrypt/renewal-hooks/post
     cat > /etc/letsencrypt/renewal-hooks/deploy/xraypro-xpanel.sh <<'HOOK'
 #!/bin/bash
 systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
 HOOK
     chmod +x /etc/letsencrypt/renewal-hooks/deploy/xraypro-xpanel.sh
-    xpanel_ssl_aplicar "/etc/letsencrypt/live/$dominio/fullchain.pem" "/etc/letsencrypt/live/$dominio/privkey.pem" "$dominio"
+    local svcs=() svc
+    for svc in "$@"; do [[ -n "$svc" ]] && svcs+=("$svc"); done
+    if [[ ${#svcs[@]} -eq 0 && "$nginx80" != "1" ]]; then
+        rm -f /etc/letsencrypt/renewal-hooks/pre/xraypro-xpanel.sh \
+              /etc/letsencrypt/renewal-hooks/post/xraypro-xpanel.sh
+        return
+    fi
+    {
+        echo '#!/bin/bash'
+        for svc in "${svcs[@]:-}"; do [[ -n "$svc" ]] && echo "systemctl stop $svc 2>/dev/null || true"; done
+        [[ "$nginx80" == "1" ]] && echo 'systemctl stop nginx 2>/dev/null || true'
+        echo 'exit 0'
+    } > /etc/letsencrypt/renewal-hooks/pre/xraypro-xpanel.sh
+    {
+        echo '#!/bin/bash'
+        for svc in "${svcs[@]:-}"; do [[ -n "$svc" ]] && echo "systemctl start $svc 2>/dev/null || true"; done
+        [[ "$nginx80" == "1" ]] && echo 'systemctl start nginx 2>/dev/null || true'
+        echo 'exit 0'
+    } > /etc/letsencrypt/renewal-hooks/post/xraypro-xpanel.sh
+    chmod +x /etc/letsencrypt/renewal-hooks/pre/xraypro-xpanel.sh \
+             /etc/letsencrypt/renewal-hooks/post/xraypro-xpanel.sh
+    info "Renovación automática: se pausará lo mismo unos segundos cada ~60 días."
+}
+
+xpanel_ssl_letsencrypt() {
+    local dominio_def dominio conf puerto_panel r
+    dominio_def="$(xpanel_port_file DomainPanel)"
+    [[ -z "$dominio_def" ]] && dominio_def="$(py_get domain 2>/dev/null)"
+    read -rp "Dominio que apunta a esta VPS [$dominio_def]: " dominio
+    dominio="${dominio:-$dominio_def}"
+    [[ "$dominio" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$dominio" == *.* ]] \
+        || { err "Escribe un dominio válido, ej: panel.tudominio.com"; return; }
+    ssh_apt certbot
+    command -v certbot >/dev/null 2>&1 \
+        || { err "certbot no quedó instalado; no toco ningún servicio."; return; }
+    conf="$(xpanel_nginx_conf)"
+    puerto_panel="$(xpanel_url_port)"; puerto_panel="${puerto_panel:-8081}"
+
+    # Si el bloque por defecto de nginx aún quiere el 80 y el panel va en
+    # otro puerto, moverlo: así nginx y el ocupante del 80 dejan de chocar.
+    if [[ "$puerto_panel" != "80" ]] && xpanel_nginx_escucha_80 "$conf" default; then
+        local libre=8082
+        while [[ -n "$(xpanel_puerto_ocupantes "$libre")" ]]; do libre=$((libre+1)); done
+        warn "El bloque por defecto de nginx escucha en el puerto 80 y choca con quien lo ocupe."
+        read -rp "¿Mover ese bloque al puerto $libre? (el panel sigue en el $puerto_panel) [s/N]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+            xpanel_mover_bloque_default "$conf" "$libre" || return
+            if systemctl is-active --quiet nginx; then
+                systemctl restart nginx 2>/dev/null \
+                    && ok "nginx reiniciado sin el puerto 80." \
+                    || warn "nginx no reinició; sigo y lo intento al final."
+            fi
+        else
+            warn "Sin moverlo, nginx puede seguir sin arrancar tras restaurar el ocupante del 80."
+        fi
+    fi
+
+    # ¿Quién ocupa el 80? certbot standalone lo necesita libre.
+    local ocupantes proc pid svc_cg svc pausar=() no_pausables=() nginx_ocupa=0
+    ocupantes="$(xpanel_puerto_ocupantes 80)"
+    if [[ -n "$ocupantes" ]]; then
+        warn "El puerto 80 está ocupado; Let's Encrypt lo necesita libre unos segundos:"
+        while read -r proc pid; do
+            [[ -n "$proc" ]] || continue
+            svc_cg="$(xpanel_servicio_de_cgroup "$(cat /proc/"$pid"/cgroup 2>/dev/null)")"
+            echo "  - proceso $proc (pid $pid)${svc_cg:+, servicio $svc_cg}"
+            if [[ "$proc" == "nginx" && "$svc_cg" == "nginx" ]] \
+               && systemctl is-active --quiet nginx; then
+                nginx_ocupa=1
+                continue
+            fi
+            svc="$(xpanel_servicio_pausable "$proc" "$svc_cg")"
+            # tx-ui/x-ui: probar también el otro nombre de unidad.
+            if [[ -n "$svc" ]] && ! systemctl cat "$svc" >/dev/null 2>&1; then
+                case "$svc" in
+                    tx-ui) systemctl cat x-ui >/dev/null 2>&1 && svc="x-ui" || svc="" ;;
+                    x-ui)  systemctl cat tx-ui >/dev/null 2>&1 && svc="tx-ui" || svc="" ;;
+                    *) svc="" ;;
+                esac
+            fi
+            if [[ -n "$svc" ]]; then
+                case " ${pausar[*]:-} " in *" $svc "*) ;; *) pausar+=("$svc") ;; esac
+            else
+                no_pausables+=("$proc (pid $pid)${svc_cg:+, servicio $svc_cg}")
+            fi
+        done <<< "$ocupantes"
+    else
+        info "El puerto 80 está libre."
+    fi
+
+    if [[ ${#no_pausables[@]} -gt 0 ]]; then
+        err "No pauso esto porque no sé si es seguro (nunca mato procesos):"
+        local np; for np in "${no_pausables[@]}"; do echo "  - $np"; done
+        err "No cambié nada. Libera el puerto 80 a mano o usa la opción 2 (autofirmado)."
+        warn "Si me mandas foto de esta pantalla, te digo qué es ese proceso."
+        return
+    fi
+
+    if [[ ${#pausar[@]} -gt 0 || "$nginx_ocupa" == "1" ]]; then
+        local lista="${pausar[*]:-}"
+        [[ "$nginx_ocupa" == "1" ]] && lista="${lista:+$lista + }nginx (el del panel)"
+        warn "Para emitir el certificado hay que pausar: $lista"
+        warn "Solo durante la emisión (segundos); se restaura SIEMPRE al terminar, salga bien o mal."
+        read -rp "¿Pausar $lista y pedir el certificado? [s/N]: " r
+        [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado; no cambié nada. La opción 2 (autofirmado) no necesita el puerto 80."; return; }
+    fi
+
+    XPANEL_SSL_PAUSADOS=()
+    XPANEL_SSL_NGINX_PAUSADO=0
+    trap 'xpanel_ssl_restaurar; trap - INT TERM EXIT; return 130' INT TERM
+    trap 'xpanel_ssl_restaurar' EXIT
+    local svc2
+    for svc2 in "${pausar[@]:-}"; do
+        [[ -n "$svc2" ]] || continue
+        info "Pausando $svc2..."
+        if systemctl stop "$svc2" 2>/dev/null; then
+            XPANEL_SSL_PAUSADOS+=("$svc2")
+        else
+            err "No pude pausar $svc2; restauro lo pausado y cancelo."
+            xpanel_ssl_restaurar; trap - INT TERM EXIT; return
+        fi
+    done
+    if [[ "$nginx_ocupa" == "1" ]]; then
+        info "Pausando nginx (el del panel)..."
+        systemctl stop nginx 2>/dev/null && XPANEL_SSL_NGINX_PAUSADO=1
+    fi
+    local espera
+    for espera in 1 2 3 4 5; do
+        [[ -z "$(xpanel_puerto_ocupantes 80)" ]] && break
+        sleep 1
+    done
+    if [[ -n "$(xpanel_puerto_ocupantes 80)" ]]; then
+        err "El puerto 80 sigue ocupado tras pausar: $(xpanel_puerto_ocupantes 80 | tr '\n' ' ')"
+        err "No mato procesos; restauro todo y cancelo. Foto de esta pantalla y lo revisamos."
+        xpanel_ssl_restaurar; trap - INT TERM EXIT
+        xpanel_ssl_arrancar_nginx
+        return
+    fi
+
+    ssh_fw_open 80 tcp
+    info "Pidiendo el certificado a Let's Encrypt para $dominio..."
+    certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
+    local rc=$?
+
+    if [[ $rc -ne 0 || ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]]; then
+        err "No se pudo obtener el certificado. Revisa que $dominio apunte a esta VPS"
+        err "y que el puerto 80 se alcance desde internet (firewall del proveedor)."
+        xpanel_ssl_restaurar; trap - INT TERM EXIT
+        xpanel_ssl_arrancar_nginx
+        return
+    fi
+    ok "Certificado obtenido para $dominio."
+
+    # Aplicar SSL sin arrancar nginx todavía: primero se restaura el
+    # ocupante del 80 para que no pierda su puerto contra nginx.
+    local nginx80=0
+    xpanel_nginx_escucha_80 "$conf" cualquiera && nginx80=1
+    if ! xpanel_ssl_aplicar "/etc/letsencrypt/live/$dominio/fullchain.pem" \
+            "/etc/letsencrypt/live/$dominio/privkey.pem" "$dominio" sin-arrancar; then
+        err "El certificado quedó guardado, pero no pude aplicar el SSL en nginx."
+        xpanel_ssl_restaurar; trap - INT TERM EXIT
+        xpanel_ssl_arrancar_nginx
+        return
+    fi
+    xpanel_ssl_hooks_renovacion "$nginx80" "${XPANEL_SSL_PAUSADOS[@]:-}"
+    xpanel_ssl_restaurar; trap - INT TERM EXIT
+    if xpanel_ssl_arrancar_nginx; then
+        ok "SSL activo en el panel: $(xpanel_url)"
+    else
+        warn "El SSL quedó aplicado en la config; falta que nginx arranque (ver arriba)."
+    fi
 }
 
 xpanel_ssl_autofirmado() {
@@ -1753,6 +2018,9 @@ xpanel_ssl_autofirmado() {
 
 xpanel_ssl_quitar() {
     xpanel_nginx_edit nossl || return
+    rm -f /etc/letsencrypt/renewal-hooks/pre/xraypro-xpanel.sh \
+          /etc/letsencrypt/renewal-hooks/post/xraypro-xpanel.sh \
+          /etc/letsencrypt/renewal-hooks/deploy/xraypro-xpanel.sh
     xpanel_set_port_file SSLPanel "False"
     ok "SSL quitado; el panel vuelve a HTTP: $(xpanel_url)"
 }
