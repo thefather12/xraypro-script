@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.38"
+XRAYPRO_VERSION="5.39"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1332,8 +1332,8 @@ panel_ruta() {
 }
 
 # ---------- panel principal XPanel (Laravel + sing-box) ----------
-# XPanel es el panel principal (decisión de Antonio 2026-12-18); TX-UI queda
-# como panel anterior/alterno. Instala nginx+MariaDB+PHP8.1
+# XPanel queda como panel alterno (su núcleo es ionCube cerrado);
+# TURBO PANEL propio es el principal y TX-UI el anterior/alterno. Instala nginx+MariaDB+PHP8.1
 # y maneja usuarios SSH/sing-box; puede chocar en 80/443 con inbounds del
 # script. Los datos del modo script (BASE_DIR) no se tocan.
 XPANEL_INSTALL_URL="https://raw.githubusercontent.com/xpanel-cp/XPanel-SSH-User-Management/master/install.sh"
@@ -1406,7 +1406,7 @@ xpanel_install() {
     warn "Recomendado en VPS limpia o de prueba, no encima de tu OVH en producción."
     if systemctl is-active --quiet x-ui 2>/dev/null; then
         warn "TX-UI está corriendo: puede chocar en puertos (80/443/panel) con XPanel."
-        warn "Si algo choca, apaga TX-UI en Panel web > 2) Panel anterior TX-UI > Apagar."
+        warn "Si algo choca, apaga TX-UI en Panel web > 3) Panel anterior TX-UI > Apagar."
     fi
     read -rp "¿Instalar XPanel de todos modos? (s/N): " r
     [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado."; return; }
@@ -1511,7 +1511,7 @@ xpanel_estado() {
     local admin usuario contra php_u db_u
     admin="$(xpanel_admin)"; usuario="${admin%%|*}"; contra="${admin#*|}"
     php_u="$(xpanel_php_unit)"; db_u="$(xpanel_db_unit)"
-    render_card cyan "PANEL XPANEL (principal)" \
+    render_card cyan "PANEL XPANEL (alterno)" \
         "Panel: $([[ -d /var/www/html/app ]] && echo instalado || echo 'no instalado')" \
         "URL: $(xpanel_url)" \
         "Usuario: ${usuario:-—}" \
@@ -2715,9 +2715,764 @@ PYEOF
     fi
 }
 
+
+# ---------- panel principal TURBO PANEL (propio, PHP+SQLite) ----------
+# Panel nuestro: sin ionCube, sin licencia ni llamadas externas. Los archivos
+# viven en el repo (turbopanel/) y el script los baja de ahi; si la descarga
+# falla usa la copia local guardada en $BASE_DIR/turbopanel-src.
+TP_DIR="/var/www/turbopanel"
+TP_CONF="/etc/nginx/sites-available/turbopanel"
+TP_LINK="/etc/nginx/sites-enabled/turbopanel"
+TP_STATE="$BASE_DIR/turbopanel.env"
+TP_SRC="$BASE_DIR/turbopanel-src"
+TP_FILES="index.php lib.php checkuser.php apply-ssh.php install.sh"
+
+turbo_instalado() { [[ -f "$TP_DIR/index.php" && -f "$TP_DIR/lib.php" ]]; }
+
+turbo_state_get() {  # clave -> valor
+    [[ -f "$TP_STATE" ]] && grep -m1 "^$1=" "$TP_STATE" | cut -d= -f2-
+}
+turbo_state_set() {  # clave valor
+    mkdir -p "$BASE_DIR"; touch "$TP_STATE"
+    if grep -q "^$1=" "$TP_STATE"; then sed -i "s|^$1=.*|$1=$2|" "$TP_STATE"
+    else echo "$1=$2" >> "$TP_STATE"; fi
+}
+
+turbo_port() {
+    local p; p="$(turbo_state_get port)"
+    if [[ -z "$p" && -f "$TP_CONF" ]]; then
+        p="$(grep -m1 -oE 'listen[[:space:]]+(\[::\]:)?[0-9]+' "$TP_CONF" | grep -oE '[0-9]+$')"
+    fi
+    echo "${p:-8081}"
+}
+
+turbo_url() {
+    local dominio; dominio="$(turbo_state_get domain)"
+    if [[ "$(turbo_state_get ssl)" == "True" && -n "$dominio" ]]; then
+        echo "https://$dominio:$(turbo_port)/"
+    else
+        echo "http://$(server_address):$(turbo_port)/"
+    fi
+}
+
+turbo_codigo_local() {  # puerto -> codigo HTTP de /login (http o https)
+    local puerto="${1:-$(turbo_port)}" codigo
+    codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$puerto/login" 2>/dev/null)"
+    if [[ -z "$codigo" || "$codigo" == "000" ]]; then
+        codigo="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:$puerto/login" 2>/dev/null)"
+    fi
+    echo "${codigo:-000}"
+}
+
+# Baja los archivos del panel al cache local. Orden: carpeta turbopanel/
+# junto al script (repo clonado), repo raw, y si todo falla el cache previo.
+turbo_fetch() {
+    mkdir -p "$TP_SRC"
+    local junto f tmp ok_todo=1
+    junto="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/turbopanel"
+    for f in $TP_FILES; do
+        if [[ -f "$junto/$f" ]]; then
+            cp "$junto/$f" "$TP_SRC/$f" && continue
+        fi
+        tmp="$TP_SRC/.$f.tmp"
+        if curl -Ls --max-time 60 -o "$tmp" "$REPO_RAW/turbopanel/$f?v=$(date +%s)" \
+           && [[ -s "$tmp" ]] && grep -q "TURBO" "$tmp"; then
+            mv "$tmp" "$TP_SRC/$f"
+        else
+            rm -f "$tmp"
+            if [[ -s "$TP_SRC/$f" ]]; then
+                warn "No pude bajar $f; uso la copia local guardada."
+            else
+                err "No pude bajar $f ni hay copia local. Revisa internet y reintenta."
+                ok_todo=0
+            fi
+        fi
+    done
+    [[ "$ok_todo" == "1" ]]
+}
+
+# Bloque nginx propio del panel: puerto [cert key]
+turbo_escribir_bloque() {
+    local puerto="$1" cert="${2:-}" key="${3:-}" sock include_php ssl_lineas=""
+    sock="$(xpanel_php_sock)"
+    if [[ -f /etc/nginx/snippets/fastcgi-php.conf ]]; then
+        include_php='        include snippets/fastcgi-php.conf;'
+    else
+        include_php='        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;'
+    fi
+    if [[ -n "$cert" && -n "$key" ]]; then
+        ssl_lineas="    ssl_certificate $cert;
+    ssl_certificate_key $key;"
+        cat > "$TP_CONF" <<EOF
+# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)
+server {
+    listen $puerto ssl;
+    listen [::]:$puerto ssl;
+    server_name _;
+    root $TP_DIR;
+    index index.php;
+$ssl_lineas
+    client_max_body_size 20m;
+    location / { try_files \$uri \$uri/ /index.php?\$query_string; }
+    location ~ \\.php\$ {
+$include_php
+        fastcgi_pass unix:$sock;
+    }
+    location ~ /(data|apply-ssh\\.php) { deny all; }
+}
+EOF
+    else
+        cat > "$TP_CONF" <<EOF
+# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)
+server {
+    listen $puerto;
+    listen [::]:$puerto;
+    server_name _;
+    root $TP_DIR;
+    index index.php;
+    client_max_body_size 20m;
+    location / { try_files \$uri \$uri/ /index.php?\$query_string; }
+    location ~ \\.php\$ {
+$include_php
+        fastcgi_pass unix:$sock;
+    }
+    location ~ /(data|apply-ssh\\.php) { deny all; }
+}
+EOF
+    fi
+}
+
+# Reescribe el bloque conservando el SSL guardado, valida y recarga nginx.
+# Si nginx -t falla, restaura el bloque y enlace anteriores.
+turbo_aplicar_bloque() {  # puerto
+    local puerto="$1" cert="" key="" bak="" link_bak=0
+    if [[ "$(turbo_state_get ssl)" == "True" ]]; then
+        cert="$(turbo_state_get cert)"; key="$(turbo_state_get key)"
+        [[ -f "$cert" && -f "$key" ]] || { cert=""; key=""; }
+    fi
+    mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+    if [[ -f "$TP_CONF" ]]; then bak="$TP_CONF.xraypro-bak"; cp "$TP_CONF" "$bak"; fi
+    [[ -L "$TP_LINK" || -f "$TP_LINK" ]] && link_bak=1
+    turbo_escribir_bloque "$puerto" "$cert" "$key"
+    ln -sf "$TP_CONF" "$TP_LINK"
+    if ! nginx -t >/dev/null 2>&1; then
+        err "La config de nginx quedó mal; restauro la anterior:"
+        nginx -t 2>&1 | sed 's/^/  /'
+        if [[ -n "$bak" ]]; then cp "$bak" "$TP_CONF"; else rm -f "$TP_CONF"; fi
+        [[ "$link_bak" == "0" ]] && rm -f "$TP_LINK"
+        return 1
+    fi
+    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
+}
+
+turbo_checkuser_install() {
+    local phpbin; phpbin="$(command -v php || echo /usr/bin/php)"
+    cat > /etc/systemd/system/turbopanel-checkuser.service <<EOF
+[Unit]
+Description=TURBO PANEL CheckUser V2Ray puerto 89
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$phpbin -S 0.0.0.0:89 -t $TP_DIR $TP_DIR/checkuser.php
+User=www-data
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable turbopanel-checkuser >/dev/null 2>&1 || true
+    if systemctl is-active --quiet turbopanel-checkuser 2>/dev/null; then
+        systemctl restart turbopanel-checkuser 2>/dev/null || true
+        ok "CheckUser TURBO PANEL activo en el 89: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+    elif ss -ltn 2>/dev/null | grep -q ':89 '; then
+        warn "El puerto 89 ya lo ocupa otro chequeo (script/XPanel/TX-UI)."
+        warn "TURBO PANEL funciona igual; para usar el suyo: Panel web > 1) TURBO PANEL > 6) CheckUser 89."
+    else
+        systemctl restart turbopanel-checkuser 2>/dev/null || true
+        ssh_fw_open 89 tcp
+        sleep 1
+        ok "CheckUser TURBO PANEL activo en el 89: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+    fi
+}
+
+turbo_install() {
+    local actual puerto libre ocupante r f usuario grupo php_u
+    actual="$(turbo_port)"
+    if turbo_instalado; then
+        info "TURBO PANEL ya está instalado: esto lo actualiza sin tocar su BD ni usuarios."
+    fi
+    read -rp "Puerto del panel [$actual]: " puerto
+    puerto="${puerto:-$actual}"
+    [[ "$puerto" =~ ^[0-9]+$ ]] && (( puerto >= 1 && puerto <= 65535 )) \
+        || { err "Puerto no válido."; return; }
+    # Si el puerto lo ocupa otro bloque/servicio (ej. XPanel en el 8081),
+    # ofrecer el siguiente libre en vez de chocar.
+    ocupante="$(xpanel_puerto_ocupante "$puerto")"
+    if [[ -n "$ocupante" && ! ( "$puerto" == "$actual" && -f "$TP_CONF" ) ]]; then
+        libre=$((puerto+1))
+        while [[ -n "$(xpanel_puerto_ocupante "$libre")" ]]; do libre=$((libre+1)); done
+        warn "El puerto $puerto ya lo ocupa: $ocupante"
+        read -rp "¿Instalar TURBO PANEL en el puerto libre $libre? [s/N]: " r
+        [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado; no cambié nada."; return; }
+        puerto="$libre"
+    fi
+    info "Instalando dependencias (nginx, PHP-FPM, SQLite, cron)..."
+    if ! command -v nginx >/dev/null 2>&1 || ! command -v php >/dev/null 2>&1; then
+        apt-get update -y >/dev/null 2>&1 || true
+    fi
+    local paq
+    for paq in nginx php-fpm php-sqlite3 curl sqlite3 cron; do ssh_apt "$paq"; done
+    command -v nginx >/dev/null 2>&1 && command -v php >/dev/null 2>&1 \
+        || { err "nginx o PHP no quedaron instalados; revisa apt."; return; }
+    php_u="$(xpanel_php_unit)"
+    systemctl enable --now nginx cron ${php_u:+"$php_u"} >/dev/null 2>&1 || true
+
+    info "Descargando TURBO PANEL desde el repo (turbopanel/)..."
+    turbo_fetch || return
+
+    # Respaldo de la BD antes de actualizar; nunca se sobrescribe data/
+    if [[ -f "$TP_DIR/data/turbopanel.sqlite" ]]; then
+        local bk="/root/turbopanel-bd-respaldo-$(date +%Y%m%d-%H%M%S).sqlite"
+        cp "$TP_DIR/data/turbopanel.sqlite" "$bk" && ok "Respaldo de la BD: $bk"
+    fi
+    mkdir -p "$TP_DIR/data"
+    for f in index.php lib.php checkuser.php apply-ssh.php; do
+        cp "$TP_SRC/$f" "$TP_DIR/$f" || { err "No pude copiar $f a $TP_DIR."; return; }
+    done
+    # Permisos correctos desde la instalación (la causa del 500 en XPanel):
+    # dueño = usuario real del pool PHP-FPM y BD creada como ese usuario.
+    read -r usuario grupo <<< "$(xpanel_php_pool_usuario)"
+    usuario="${usuario:-www-data}"; grupo="${grupo:-www-data}"
+    chown -R "$usuario:$grupo" "$TP_DIR" 2>/dev/null || chown -R www-data:www-data "$TP_DIR"
+    chmod 775 "$TP_DIR/data"; chmod 644 "$TP_DIR"/*.php
+    if command -v sudo >/dev/null 2>&1; then
+        sudo -u "$usuario" php -r 'require "/var/www/turbopanel/lib.php"; tp_db();' 2>/dev/null \
+            || runuser -u "$usuario" -- php -r 'require "/var/www/turbopanel/lib.php"; tp_db();' 2>/dev/null \
+            || warn "No pude inicializar la BD como $usuario; se creará en la primera entrada."
+    fi
+    chown -R "$usuario:$grupo" "$TP_DIR/data" 2>/dev/null || true
+
+    turbo_state_set port "$puerto"
+    if ! turbo_aplicar_bloque "$puerto"; then
+        err "El panel quedó copiado pero nginx no aceptó el bloque (ver arriba)."
+        warn "Si el choque es el bloque por defecto en el 80: Servicios > 5) Reparar nginx."
+        return
+    fi
+    # Cron SSH: el panel web no tiene sudo; root aplica usuarios cada 5 min.
+    local phpbin; phpbin="$(command -v php || echo /usr/bin/php)"
+    echo "*/5 * * * * root $phpbin $TP_DIR/apply-ssh.php >/dev/null 2>&1" > /etc/cron.d/turbopanel
+    chmod 644 /etc/cron.d/turbopanel
+    turbo_checkuser_install
+    ssh_fw_open "$puerto" tcp
+    sleep 1
+    local codigo; codigo="$(turbo_codigo_local "$puerto")"
+    if [[ "$codigo" == "200" ]]; then
+        ok "TURBO PANEL listo. Prueba local /login: HTTP $codigo"
+        ok "Entra por: $(turbo_url)"
+        info "Primera entrada: crea tu administrador en la web."
+    else
+        err "TURBO PANEL instalado pero la prueba local /login dio HTTP $codigo (no lo doy por bueno)."
+        warn "Últimas líneas de nginx:"
+        tail -8 /var/log/nginx/error.log 2>/dev/null | sed 's/^/  /'
+        warn "Revisa Servicios del panel y Ver logs; si el 80 choca, Servicios > 5) Reparar nginx."
+    fi
+}
+
+turbo_estado() {
+    local php_u admin="sin crear (primera entrada)"
+    php_u="$(xpanel_php_unit)"
+    if [[ -f "$TP_DIR/data/turbopanel.sqlite" ]] && command -v sqlite3 >/dev/null 2>&1; then
+        local n; n="$(sqlite3 "$TP_DIR/data/turbopanel.sqlite" 'SELECT COUNT(*) FROM admins;' 2>/dev/null)"
+        [[ "$n" =~ ^[0-9]+$ && "$n" -gt 0 ]] && admin="creado"
+    fi
+    render_card cyan "TURBO PANEL (principal)" \
+        "Panel: $(turbo_instalado && echo instalado || echo 'no instalado')" \
+        "URL: $(turbo_url)" \
+        "Administrador: $admin" \
+        "nginx: $(marca_estado "$(systemctl is-active nginx 2>/dev/null)")   PHP-FPM: $(marca_estado "$(systemctl is-active "${php_u:-php-fpm}" 2>/dev/null)")" \
+        "CheckUser 89: $(marca_estado "$(systemctl is-active turbopanel-checkuser 2>/dev/null)")   Cron SSH: $([[ -f /etc/cron.d/turbopanel ]] && echo sí || echo no)" \
+        "CheckUser responde: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" \
+        "Prueba local /login: HTTP $(turbo_codigo_local)" \
+        "SSL: $([[ "$(turbo_state_get ssl)" == "True" ]] && echo "sí ($(turbo_state_get domain))" || echo 'no (HTTP)')" \
+        "Nota: XPanel y TX-UI quedan como alternos."
+}
+
+turbo_servicios() {  # start|stop|restart
+    local accion="$1" php_u
+    php_u="$(xpanel_php_unit)"
+    case "$accion" in
+        start)
+            ln -sf "$TP_CONF" "$TP_LINK"
+            systemctl start nginx ${php_u:+"$php_u"} 2>/dev/null || true
+            systemctl restart turbopanel-checkuser 2>/dev/null || true
+            ;;
+        stop)
+            # Apagar solo este panel: quitar su bloque y su CheckUser.
+            # nginx sigue para los demás paneles/servicios.
+            rm -f "$TP_LINK"
+            systemctl stop turbopanel-checkuser 2>/dev/null || true
+            ;;
+        restart)
+            ln -sf "$TP_CONF" "$TP_LINK"
+            systemctl restart ${php_u:+"$php_u"} 2>/dev/null || true
+            systemctl restart turbopanel-checkuser 2>/dev/null || true
+            ;;
+    esac
+    if nginx -t >/dev/null 2>&1; then
+        systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
+        ok "TURBO PANEL: $accion OK. Prueba local /login: HTTP $(turbo_codigo_local)"
+    else
+        err "nginx -t falló; revisa Ver logs > nginx."
+        nginx -t 2>&1 | sed 's/^/  /'
+    fi
+}
+
+turbo_reparar_nginx() {
+    local puerto ocupante proc pid conf libre r
+    puerto="$(turbo_port)"
+    conf="$(xpanel_nginx_conf)"
+    info "Revisando quién ocupa los puertos 80, 443 y $puerto..."
+    local pt
+    for pt in 80 443 "$puerto"; do
+        ocupante="$(xpanel_puerto_ocupante "$pt")"
+        if [[ -n "$ocupante" ]]; then warn "Puerto $pt ocupado por: $ocupante"
+        else info "Puerto $pt libre."; fi
+    done
+    ocupante="$(xpanel_puerto_ocupante 80)"
+    proc="${ocupante%% *}"
+    if [[ -n "$ocupante" && "$proc" != "nginx" && "$puerto" != "80" && -n "$conf" ]] \
+       && xpanel_nginx_escucha_80 "$conf" default; then
+        libre=8082
+        while [[ -n "$(xpanel_puerto_ocupante "$libre")" ]]; do libre=$((libre+1)); done
+        warn "El bloque por defecto de nginx quiere el 80 y choca con $ocupante."
+        warn "TURBO PANEL va en su puerto $puerto; mover el default no lo afecta."
+        read -rp "¿Mover el bloque por defecto del 80 al $libre? [s/N]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+            xpanel_mover_bloque_default "$conf" "$libre" || return
+        fi
+    fi
+    if nginx -t; then
+        systemctl restart nginx \
+            && ok "nginx activo. TURBO PANEL: $(turbo_url) (prueba local HTTP $(turbo_codigo_local))" \
+            || err "nginx no arrancó; revisa Ver logs > nginx."
+    else
+        err "nginx -t falló; no arranco nada. Revisa la config."
+    fi
+}
+
+turbo_servicios_menu() {
+    while true; do
+        render_submenu cyan "SERVICIOS DE TURBO PANEL" \
+            "1) Encender panel (bloque nginx + CheckUser)" \
+            "2) Apagar panel (quita su bloque; nginx sigue)" \
+            "3) Reiniciar panel" \
+            "4) Ver estado y acceso" \
+            "5) Reparar nginx (puerto 80 ocupado)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) turbo_servicios start ;;
+            2) turbo_servicios stop ;;
+            3) turbo_servicios restart ;;
+            4) turbo_estado ;;
+            5) turbo_reparar_nginx ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+turbo_cambiar_puerto() {
+    turbo_instalado || { err "Primero instala TURBO PANEL (opción 1)."; return; }
+    local actual nuevo
+    actual="$(turbo_port)"
+    read -rp "Puerto nuevo del panel [actual $actual]: " nuevo
+    [[ "$nuevo" =~ ^[0-9]+$ ]] && (( nuevo >= 1 && nuevo <= 65535 )) || { err "Puerto no válido."; return; }
+    if [[ "$nuevo" != "$actual" && -n "$(xpanel_puerto_ocupante "$nuevo")" ]]; then
+        err "El puerto $nuevo ya está ocupado por: $(xpanel_puerto_ocupante "$nuevo")"; return
+    fi
+    turbo_aplicar_bloque "$nuevo" || return
+    turbo_state_set port "$nuevo"
+    ssh_fw_open "$nuevo" tcp
+    sleep 1
+    ok "Puerto de TURBO PANEL cambiado a $nuevo. Prueba local /login: HTTP $(turbo_codigo_local "$nuevo")"
+    turbo_estado
+}
+
+turbo_ssl_aplicar() {  # cert key dominio
+    turbo_state_set cert "$1"; turbo_state_set key "$2"
+    turbo_state_set domain "$3"; turbo_state_set ssl "True"
+    turbo_aplicar_bloque "$(turbo_port)" || return 1
+    ssh_fw_open "$(turbo_port)" tcp
+    sleep 1
+    ok "SSL activo en TURBO PANEL: $(turbo_url) (prueba local HTTP $(turbo_codigo_local))"
+}
+
+turbo_ssl_hooks() {  # nginx_en_80(0/1) servicio...
+    local nginx80="$1"; shift
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy \
+             /etc/letsencrypt/renewal-hooks/pre \
+             /etc/letsencrypt/renewal-hooks/post
+    cat > /etc/letsencrypt/renewal-hooks/deploy/xraypro-turbopanel.sh <<'HOOK'
+#!/bin/bash
+systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+HOOK
+    chmod +x /etc/letsencrypt/renewal-hooks/deploy/xraypro-turbopanel.sh
+    local svcs=() svc
+    for svc in "$@"; do [[ -n "$svc" ]] && svcs+=("$svc"); done
+    if [[ ${#svcs[@]} -eq 0 && "$nginx80" != "1" ]]; then
+        rm -f /etc/letsencrypt/renewal-hooks/pre/xraypro-turbopanel.sh \
+              /etc/letsencrypt/renewal-hooks/post/xraypro-turbopanel.sh
+        return
+    fi
+    {
+        echo '#!/bin/bash'
+        for svc in "${svcs[@]:-}"; do
+            [[ -n "$svc" ]] || continue
+            case "$svc" in
+                docker:*) echo "docker stop ${svc#docker:} >/dev/null 2>&1 || true" ;;
+                *) echo "systemctl stop $svc 2>/dev/null || true" ;;
+            esac
+        done
+        [[ "$nginx80" == "1" ]] && echo 'systemctl stop nginx 2>/dev/null || true'
+        echo 'exit 0'
+    } > /etc/letsencrypt/renewal-hooks/pre/xraypro-turbopanel.sh
+    {
+        echo '#!/bin/bash'
+        for svc in "${svcs[@]:-}"; do
+            [[ -n "$svc" ]] || continue
+            case "$svc" in
+                docker:*) echo "docker start ${svc#docker:} >/dev/null 2>&1 || true" ;;
+                *) echo "systemctl start $svc 2>/dev/null || true" ;;
+            esac
+        done
+        [[ "$nginx80" == "1" ]] && echo 'systemctl start nginx 2>/dev/null || true'
+        echo 'exit 0'
+    } > /etc/letsencrypt/renewal-hooks/post/xraypro-turbopanel.sh
+    chmod +x /etc/letsencrypt/renewal-hooks/pre/xraypro-turbopanel.sh \
+             /etc/letsencrypt/renewal-hooks/post/xraypro-turbopanel.sh
+    info "Renovación automática: se pausará lo mismo unos segundos cada ~60 días."
+}
+
+# Mismo flujo que el SSL de XPanel: detecta el ocupante del 80 (servicio o
+# contenedor Docker), lo pausa solo con confirmación y lo restaura siempre.
+turbo_ssl_letsencrypt() {
+    turbo_instalado || { err "Primero instala TURBO PANEL (opción 1)."; return; }
+    local dominio_def dominio conf r
+    dominio_def="$(turbo_state_get domain)"
+    [[ -z "$dominio_def" ]] && dominio_def="$(py_get domain 2>/dev/null)"
+    read -rp "Dominio que apunta a esta VPS [$dominio_def]: " dominio
+    dominio="${dominio:-$dominio_def}"
+    [[ "$dominio" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$dominio" == *.* ]] \
+        || { err "Escribe un dominio válido, ej: panel.tudominio.com"; return; }
+    ssh_apt certbot
+    command -v certbot >/dev/null 2>&1 \
+        || { err "certbot no quedó instalado; no toco ningún servicio."; return; }
+    conf="$(xpanel_nginx_conf)"
+    if [[ "$(turbo_port)" != "80" ]] && xpanel_nginx_escucha_80 "$conf" default; then
+        local libre=8082
+        while [[ -n "$(xpanel_puerto_ocupante "$libre")" ]]; do libre=$((libre+1)); done
+        warn "El bloque por defecto de nginx escucha en el 80 y choca con quien lo ocupe."
+        read -rp "¿Mover ese bloque al puerto $libre? (TURBO PANEL sigue en el $(turbo_port)) [s/N]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+            xpanel_mover_bloque_default "$conf" "$libre" || return
+            systemctl is-active --quiet nginx && systemctl restart nginx 2>/dev/null || true
+        fi
+    fi
+    local ocupantes proc pid svc_cg svc pausar=() no_pausables=() nginx_ocupa=0 docker_ocupa=0 pausar_docker=()
+    ocupantes="$(xpanel_puerto_ocupantes 80)"
+    if [[ -n "$ocupantes" ]]; then
+        warn "El puerto 80 está ocupado; Let's Encrypt lo necesita libre unos segundos:"
+        while read -r proc pid; do
+            [[ -n "$proc" ]] || continue
+            svc_cg="$(xpanel_servicio_de_cgroup "$(cat /proc/"$pid"/cgroup 2>/dev/null)")"
+            echo "  - proceso $proc (pid $pid)${svc_cg:+, servicio $svc_cg}"
+            if [[ "$proc" == "nginx" && "$svc_cg" == "nginx" ]] \
+               && systemctl is-active --quiet nginx; then
+                nginx_ocupa=1; continue
+            fi
+            if [[ "$proc" == "docker-proxy" || "$svc_cg" == "docker" ]]; then
+                docker_ocupa=1; continue
+            fi
+            svc="$(xpanel_servicio_pausable "$proc" "$svc_cg")"
+            if [[ -n "$svc" ]] && ! systemctl cat "$svc" >/dev/null 2>&1; then
+                case "$svc" in
+                    tx-ui) systemctl cat x-ui >/dev/null 2>&1 && svc="x-ui" || svc="" ;;
+                    x-ui)  systemctl cat tx-ui >/dev/null 2>&1 && svc="tx-ui" || svc="" ;;
+                    *) svc="" ;;
+                esac
+            fi
+            if [[ -n "$svc" ]]; then
+                case " ${pausar[*]:-} " in *" $svc "*) ;; *) pausar+=("$svc") ;; esac
+            else
+                no_pausables+=("$proc (pid $pid)${svc_cg:+, servicio $svc_cg}")
+            fi
+        done <<< "$ocupantes"
+    else
+        info "El puerto 80 está libre."
+    fi
+    if [[ "$docker_ocupa" == "1" ]]; then
+        local contenedores cid cnombre
+        contenedores="$(xpanel_docker_contenedores_80)"
+        if [[ -n "$contenedores" ]]; then
+            warn "El puerto 80 lo publica Docker. Contenedor(es) que lo usan:"
+            while read -r cid cnombre; do
+                [[ -n "$cnombre" ]] || continue
+                echo "  - contenedor $cnombre ($cid)"
+                case " ${pausar_docker[*]:-} " in *" $cnombre "*) ;; *) pausar_docker+=("$cnombre") ;; esac
+            done <<< "$contenedores"
+        else
+            warn "No pude aislar el contenedor Docker que publica el 80."
+            warn "La alternativa es pausar el servicio docker completo unos segundos."
+            case " ${pausar[*]:-} " in *" docker "*) ;; *) pausar+=("docker") ;; esac
+        fi
+    fi
+    if [[ ${#no_pausables[@]} -gt 0 ]]; then
+        err "No pauso esto porque no sé si es seguro (nunca mato procesos):"
+        local np; for np in "${no_pausables[@]}"; do echo "  - $np"; done
+        err "No cambié nada. Libera el puerto 80 a mano o usa la opción 2 (autofirmado)."
+        return
+    fi
+    if [[ ${#pausar[@]} -gt 0 || ${#pausar_docker[@]} -gt 0 || "$nginx_ocupa" == "1" ]]; then
+        local lista="${pausar[*]:-}" cdocker
+        for cdocker in "${pausar_docker[@]:-}"; do
+            [[ -n "$cdocker" ]] && lista="${lista:+$lista + }contenedor Docker $cdocker"
+        done
+        [[ "$nginx_ocupa" == "1" ]] && lista="${lista:+$lista + }nginx"
+        warn "Para emitir el certificado hay que pausar: $lista"
+        warn "Solo durante la emisión (segundos); se restaura SIEMPRE al terminar."
+        read -rp "¿Pausar $lista y pedir el certificado? [s/N]: " r
+        [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado; no cambié nada. La opción 2 (autofirmado) no necesita el 80."; return; }
+    fi
+    XPANEL_SSL_PAUSADOS=(); XPANEL_SSL_DOCKER_PAUSADOS=(); XPANEL_SSL_NGINX_PAUSADO=0
+    trap 'xpanel_ssl_restaurar; trap - INT TERM EXIT; return 130' INT TERM
+    trap 'xpanel_ssl_restaurar' EXIT
+    local svc2 cont2 espera
+    for svc2 in "${pausar[@]:-}"; do
+        [[ -n "$svc2" ]] || continue
+        info "Pausando $svc2..."
+        if systemctl stop "$svc2" 2>/dev/null; then XPANEL_SSL_PAUSADOS+=("$svc2")
+        else err "No pude pausar $svc2; restauro y cancelo."
+             xpanel_ssl_restaurar; trap - INT TERM EXIT; return; fi
+    done
+    for cont2 in "${pausar_docker[@]:-}"; do
+        [[ -n "$cont2" ]] || continue
+        info "Pausando el contenedor Docker $cont2..."
+        if docker stop "$cont2" >/dev/null 2>&1; then XPANEL_SSL_DOCKER_PAUSADOS+=("$cont2")
+        else err "No pude pausar el contenedor $cont2; restauro y cancelo."
+             xpanel_ssl_restaurar; trap - INT TERM EXIT; return; fi
+    done
+    if [[ "$nginx_ocupa" == "1" ]]; then
+        info "Pausando nginx..."
+        systemctl stop nginx 2>/dev/null && XPANEL_SSL_NGINX_PAUSADO=1
+    fi
+    for espera in 1 2 3 4 5; do
+        [[ -z "$(xpanel_puerto_ocupantes 80)" ]] && break
+        sleep 1
+    done
+    if [[ -n "$(xpanel_puerto_ocupantes 80)" ]]; then
+        err "El puerto 80 sigue ocupado tras pausar; no mato procesos. Restauro todo."
+        xpanel_ssl_restaurar; trap - INT TERM EXIT
+        systemctl start nginx 2>/dev/null || true
+        return
+    fi
+    ssh_fw_open 80 tcp
+    info "Pidiendo el certificado a Let's Encrypt para $dominio..."
+    certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
+    local rc=$?
+    if [[ $rc -ne 0 || ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]]; then
+        err "No se pudo obtener el certificado. Revisa que $dominio apunte a esta VPS"
+        err "y que el puerto 80 se alcance desde internet (firewall del proveedor)."
+        xpanel_ssl_restaurar; trap - INT TERM EXIT
+        systemctl start nginx 2>/dev/null || true
+        return
+    fi
+    ok "Certificado obtenido para $dominio."
+    # Guardar el SSL sin arrancar nginx todavía: primero restaurar el
+    # ocupante del 80 para que no pierda su puerto contra nginx.
+    turbo_state_set cert "/etc/letsencrypt/live/$dominio/fullchain.pem"
+    turbo_state_set key "/etc/letsencrypt/live/$dominio/privkey.pem"
+    turbo_state_set domain "$dominio"; turbo_state_set ssl "True"
+    local nginx80=0
+    xpanel_nginx_escucha_80 "$conf" cualquiera && nginx80=1
+    local hooks_args=("${XPANEL_SSL_PAUSADOS[@]:-}") hc
+    for hc in "${XPANEL_SSL_DOCKER_PAUSADOS[@]:-}"; do
+        [[ -n "$hc" ]] && hooks_args+=("docker:$hc")
+    done
+    turbo_ssl_hooks "$nginx80" "${hooks_args[@]:-}"
+    xpanel_ssl_restaurar; trap - INT TERM EXIT
+    if turbo_aplicar_bloque "$(turbo_port)"; then
+        sleep 1
+        ok "SSL activo en TURBO PANEL: $(turbo_url) (prueba local HTTP $(turbo_codigo_local))"
+    else
+        warn "El certificado quedó guardado; falta que nginx acepte el bloque (ver arriba)."
+    fi
+}
+
+turbo_ssl_autofirmado() {
+    turbo_instalado || { err "Primero instala TURBO PANEL (opción 1)."; return; }
+    local dir="$BASE_DIR/turbopanel-ssl" host
+    host="$(turbo_state_get domain)"; [[ -z "$host" ]] && host="$(server_address)"
+    mkdir -p "$dir"
+    if ! openssl req -x509 -nodes -days 1095 -newkey rsa:2048 \
+        -keyout "$dir/privkey.pem" -out "$dir/fullchain.pem" \
+        -subj "/CN=$host" >/dev/null 2>&1; then
+        err "No se pudo generar el certificado autofirmado."; return
+    fi
+    warn "Autofirmado: el navegador mostrará aviso de seguridad al entrar."
+    turbo_ssl_aplicar "$dir/fullchain.pem" "$dir/privkey.pem" "$host"
+}
+
+turbo_ssl_quitar() {
+    turbo_state_set ssl "False"
+    turbo_aplicar_bloque "$(turbo_port)" || return
+    rm -f /etc/letsencrypt/renewal-hooks/pre/xraypro-turbopanel.sh \
+          /etc/letsencrypt/renewal-hooks/post/xraypro-turbopanel.sh \
+          /etc/letsencrypt/renewal-hooks/deploy/xraypro-turbopanel.sh
+    ok "SSL quitado; TURBO PANEL vuelve a HTTP: $(turbo_url)"
+}
+
+turbo_ssl_menu() {
+    while true; do
+        render_submenu cyan "SSL DE TURBO PANEL" \
+            "1) Activar HTTPS con Let's Encrypt (dominio)" \
+            "2) Activar HTTPS autofirmado (sin dominio)" \
+            "3) Quitar SSL (volver a HTTP)" \
+            "4) Ver estado y acceso"
+        read -rp "Elige: " op
+        case "$op" in
+            1) turbo_ssl_letsencrypt ;;
+            2) turbo_ssl_autofirmado ;;
+            3) turbo_ssl_quitar ;;
+            4) turbo_estado ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+turbo_checkuser_on() {
+    if systemctl is-active --quiet turbopanel-checkuser 2>/dev/null; then
+        ok "CheckUser 89 de TURBO PANEL ya está encendido: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+        return
+    fi
+    if ss -ltn 2>/dev/null | grep -q ':89 '; then
+        local pid svc proc
+        pid="$(ss -ltnp 2>/dev/null | grep ':89 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+        proc="$(ps -p "$pid" -o comm= 2>/dev/null)"
+        svc="$(xpanel_servicio_de_cgroup "$(cat /proc/"$pid"/cgroup 2>/dev/null)")"
+        warn "El puerto 89 lo ocupa $proc${svc:+ (servicio $svc)}: por eso el CheckUser de TURBO PANEL está apagado."
+        case "$svc" in
+            ssh|sshd|"") err "No apago eso (SSH o desconocido). El 89 sigue con el otro chequeo."; return ;;
+        esac
+        read -rp "¿Apago el servicio $svc y enciendo el CheckUser de TURBO PANEL? (s/N): " r
+        [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado; el 89 sigue con el otro chequeo."; return; }
+        systemctl stop "$svc" 2>/dev/null
+        sleep 1
+    fi
+    systemctl enable turbopanel-checkuser >/dev/null 2>&1 || true
+    systemctl restart turbopanel-checkuser 2>/dev/null || true
+    ssh_fw_open 89 tcp
+    sleep 1
+    if systemctl is-active --quiet turbopanel-checkuser; then
+        ok "CheckUser 89 de TURBO PANEL encendido: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+    else
+        err "No arrancó. Registro:"
+        journalctl -u turbopanel-checkuser -n 8 --no-pager 2>/dev/null | tail -8
+    fi
+}
+
+turbo_checkuser_menu() {
+    while true; do
+        render_submenu cyan "CHECKUSER V2RAY 89 (TURBO PANEL)" \
+            "Estado: $(marca_estado "$(systemctl is-active turbopanel-checkuser 2>/dev/null)")" \
+            "1) Encender CheckUser 89" \
+            "2) Apagar CheckUser 89" \
+            "3) Reiniciar CheckUser 89" \
+            "4) Reparar / reinstalar CheckUser 89" \
+            "5) Probar respuesta"
+        read -rp "Elige: " op
+        case "$op" in
+            1) turbo_checkuser_on ;;
+            2) systemctl stop turbopanel-checkuser 2>/dev/null; ok "CheckUser 89 apagado." ;;
+            3) systemctl restart turbopanel-checkuser 2>/dev/null; ok "CheckUser 89 reiniciado." ;;
+            4) turbo_checkuser_install; turbo_checkuser_on ;;
+            5) echo "Respuesta: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+turbo_logs_menu() {
+    while true; do
+        render_submenu cyan "LOGS DE TURBO PANEL" \
+            "1) nginx (errores)" \
+            "2) PHP-FPM" \
+            "3) CheckUser 89" \
+            "4) Cron SSH (apply-ssh)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) tail -30 /var/log/nginx/error.log 2>/dev/null || warn "Sin log de nginx." ;;
+            2) journalctl -u "$(xpanel_php_unit)" -n 30 --no-pager 2>/dev/null | tail -30 ;;
+            3) journalctl -u turbopanel-checkuser -n 30 --no-pager 2>/dev/null | tail -30 ;;
+            4) grep -i turbopanel /var/log/syslog 2>/dev/null | tail -20 || journalctl -u cron -n 20 --no-pager 2>/dev/null | tail -20 ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+turbo_desinstalar() {
+    warn "Esto quita TURBO PANEL, su bloque nginx, su CheckUser 89 y su cron SSH."
+    warn "nginx y PHP quedan instalados; tus usuarios del script no se tocan."
+    read -rp "Escribe BORRAR para confirmar: " r
+    [[ "$r" == "BORRAR" ]] || { info "Cancelado."; return; }
+    local bk="/root/turbopanel-respaldo-antes-borrar-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar -czf "$bk" "$TP_DIR/data" "$TP_STATE" 2>/dev/null && ok "Respaldo de BD y acceso: $bk"
+    systemctl stop turbopanel-checkuser 2>/dev/null || true
+    systemctl disable turbopanel-checkuser >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/turbopanel-checkuser.service /etc/cron.d/turbopanel
+    rm -f "$TP_LINK" "$TP_CONF" "$TP_STATE"
+    rm -rf "$TP_DIR"
+    systemctl daemon-reload
+    nginx -t >/dev/null 2>&1 && { systemctl reload nginx 2>/dev/null || true; }
+    ok "TURBO PANEL desinstalado."
+}
+
+turbo_menu() {
+    while true; do
+        render_submenu cyan "TURBO PANEL (principal)" \
+            "1) Instalar / actualizar TURBO PANEL + CheckUser 89" \
+            "2) Ver estado y acceso (URL)" \
+            "3) Servicios del panel (encender/apagar/reiniciar)" \
+            "4) Cambiar puerto del panel" \
+            "5) SSL del panel (Let's Encrypt / autofirmado)" \
+            "6) CheckUser V2Ray 89" \
+            "7) Ver logs" \
+            "8) Desinstalar panel"
+        read -rp "Elige: " op
+        case "$op" in
+            1) turbo_install ;;
+            2) turbo_estado ;;
+            3) turbo_servicios_menu ;;
+            4) turbo_cambiar_puerto ;;
+            5) turbo_ssl_menu ;;
+            6) turbo_checkuser_menu ;;
+            7) turbo_logs_menu ;;
+            8) turbo_desinstalar ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
 xpanel_menu() {
     while true; do
-        render_submenu cyan "PANEL XPANEL (principal)" \
+        render_submenu cyan "PANEL XPANEL (alterno)" \
             "1) Instalar / reinstalar XPanel + CheckUser 89" \
             "2) Ver estado y acceso (URL y credenciales)" \
             "3) Servicios del panel (encender/apagar/reiniciar)" \
@@ -2771,11 +3526,12 @@ txui_menu() {
 panel_menu() {
     while true; do
         render_submenu cyan "PANEL WEB" \
-            "1) Panel principal XPanel + CheckUser 89" \
-            "2) Panel anterior TX-UI (alterno)"
+            "1) Panel principal TURBO PANEL + CheckUser 89" \
+            "2) Panel XPanel (alterno)" \
+            "3) Panel anterior TX-UI (alterno)"
         read -rp "Elige: " op
         case "$op" in
-            1) xpanel_menu ;; 2) txui_menu ;;
+            1) turbo_menu ;; 2) xpanel_menu ;; 3) txui_menu ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
@@ -5583,7 +6339,7 @@ line(CYAN, "6) 🤖 Bot de Telegram")
 line(CYAN, "7) 🔄 Actualizar XRAYPRO")
 line(CYAN, "8) 🗑  Desinstalar XRAYPRO")
 line(CYAN, "9) ℹ  Ver versión")
-line(CYAN, "10) 🌐 Panel web (XPanel)")
+line(CYAN, "10) 🌐 Panel web (TURBO PANEL)")
 bottom(CYAN)
 print(f"  {WHITE}0) Salir{OFF}")
 PY
