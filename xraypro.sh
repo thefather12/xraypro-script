@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.27"
+XRAYPRO_VERSION="5.28"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -5379,6 +5379,63 @@ show_link() {
     print_user_link "$idx" "$uuid"
 }
 
+edit_uuid() {
+    local pos; pos="$(pick_user)"
+    [[ -z "$pos" ]] && { err "Usuario no encontrado."; return; }
+    local idx j
+    read -r idx j <<< "$pos"
+    local actual nombre proto
+    actual="$(python3 -c "import json;d=json.load(open('$DATA_FILE'));print(d['inbounds'][$idx]['clients'][$j]['uuid'])")"
+    nombre="$(python3 -c "import json;d=json.load(open('$DATA_FILE'));print(d['inbounds'][$idx]['clients'][$j]['name'])")"
+    proto="$(python3 -c "import json;d=json.load(open('$DATA_FILE'));print(d['inbounds'][$idx]['protocol'])")"
+    echo "Usuario: $nombre ($proto)"
+    echo "UUID actual: $actual"
+    read -rp "UUID nuevo (vacío = generar uno nuevo): " nuevo
+    [[ -z "$nuevo" ]] && nuevo="$(gen_uuid)"
+    local validado
+    validado="$(python3 - "$DATA_FILE" "$idx" "$j" "$nuevo" "$proto" <<'PYEOF'
+import json, sys, uuid as uuidlib
+f, i, j, nuevo, proto = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4].strip(), sys.argv[5]
+if proto in ("vmess", "vless"):
+    try:
+        nuevo = str(uuidlib.UUID(nuevo))
+    except Exception:
+        sys.exit(2)
+elif not nuevo:
+    sys.exit(2)
+data = json.load(open(f))
+for a, ib in enumerate(data["inbounds"]):
+    for b, c in enumerate(ib["clients"]):
+        if (a, b) != (i, j) and c["uuid"].lower() == nuevo.lower():
+            sys.exit(3)
+print(nuevo)
+PYEOF
+)"
+    if [[ -z "$validado" ]]; then
+        err "UUID nuevo no válido o ya usado por otro usuario. No se cambió nada."
+        return
+    fi
+    nuevo="$validado"
+    cp "$DATA_FILE" "$DATA_FILE.bak-edit-uuid"
+    python3 - "$DATA_FILE" "$idx" "$j" "$nuevo" <<'PYEOF'
+import json, sys
+f, i, j, nuevo = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+data = json.load(open(f))
+data["inbounds"][i]["clients"][j]["uuid"] = nuevo
+json.dump(data, open(f, "w"), indent=2)
+PYEOF
+    if ! apply_config; then
+        cp "$DATA_FILE.bak-edit-uuid" "$DATA_FILE"
+        err "La configuración no pasó la prueba. Se restauró el UUID anterior."
+        apply_config >/dev/null 2>&1 || true
+        return
+    fi
+    rm -f "$DATA_FILE.bak-edit-uuid"
+    ok "UUID de $nombre cambiado. Días, GB y estado se conservaron."
+    echo "UUID nuevo: $nuevo"
+    print_user_link "$idx" "$nuevo"
+}
+
 telegram_menu() {
     echo "Bot de Telegram: te informa del servicio y avisa"
     echo "cuando un usuario vence o agota sus GB."
@@ -5537,12 +5594,13 @@ submenu_usuarios() {
             "4) Cambiar GB de un usuario" \
             "5) Activar / deshabilitar usuario" \
             "6) Borrar usuario" \
-            "7) Ver enlace de conexión"
+            "7) Ver enlace de conexión" \
+            "8) Editar / cambiar UUID de un usuario"
         read -rp "Elige: " op
         case "$op" in
             1) add_user ;; 2) list_users ;; 3) renew_user ;;
             4) change_gb ;; 5) toggle_user ;; 6) delete_user ;;
-            7) show_link ;;
+            7) show_link ;; 8) edit_uuid ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
     done
