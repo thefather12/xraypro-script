@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.39"
+XRAYPRO_VERSION="5.40"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -6609,6 +6609,219 @@ CONF
         "Prueba en una conexión nueva sin cerrar esta."
 }
 
+
+# ---------- limpiar VPS (paneles anteriores) ----------
+# Borra SOLO instalaciones de paneles (XPanel, TX-UI y, si Antonio lo pide,
+# TURBO PANEL): servicios, contenedores con nombre de panel, bloques nginx,
+# crones, hooks y archivos. NUNCA toca SSH, root, red ni los datos de
+# XRAYPRO (usuarios/inbounds), salvo eleccion aparte con otra confirmacion.
+tool_limpiar_vps() {
+    local r incluir_turbo=0 huerfanos=0 borrar_datos=0
+    warn "Esto deja la VPS limpia de paneles anteriores, solo con XRAYPRO."
+    warn "NO toca SSH, root ni la red. Tus usuarios/inbounds NO se tocan"
+    warn "salvo que lo elijas aparte con otra confirmación."
+    if turbo_instalado; then
+        read -rp "¿Borrar también TURBO PANEL? [s/N]: " r
+        [[ "$r" =~ ^[sS]$ ]] && incluir_turbo=1
+    fi
+    read -rp "¿Quitar también paquetes huérfanos (apt autoremove)? [s/N]: " r
+    [[ "$r" =~ ^[sS]$ ]] && huerfanos=1
+    read -rp "¿Borrar ADEMÁS usuarios/inbounds de XRAYPRO? [s/N]: " r
+    if [[ "$r" =~ ^[sS]$ ]]; then
+        read -rp "Escribe BORRAR XRAYPRO para confirmar eso: " r
+        if [[ "$r" == "BORRAR XRAYPRO" ]]; then borrar_datos=1
+        else info "Datos de XRAYPRO conservados."; fi
+    fi
+
+    # --- inventario exacto de lo que se borrará ---
+    local unidades=() rutas=() nginxs=() crones=() hooks=() contenedores=() sudoers=()
+    local u f c
+    for u in checkuser89 x-ui tx-ui sing-box xpanel; do
+        systemctl cat "$u" >/dev/null 2>&1 && unidades+=("$u")
+    done
+    [[ "$incluir_turbo" == "1" ]] && systemctl cat turbopanel-checkuser >/dev/null 2>&1 \
+        && unidades+=("turbopanel-checkuser")
+    for f in /var/www/html/app /var/www/html/cp /var/www/xpanel /var/www/xpanelport \
+             /opt/xraypro-checkuser89 /usr/local/x-ui /etc/x-ui \
+             /etc/xraypro/xpanel-ssl /etc/xraypro/turbopanel-ssl; do
+        [[ -e "$f" ]] && rutas+=("$f")
+    done
+    if [[ "$incluir_turbo" == "1" ]]; then
+        for f in "$TP_DIR" "$TP_STATE" "$TP_SRC"; do [[ -e "$f" ]] && rutas+=("$f"); done
+    fi
+    for f in /etc/nginx/sites-available/xpanel /etc/nginx/sites-enabled/xpanel; do
+        [[ -e "$f" || -L "$f" ]] && nginxs+=("$f")
+    done
+    if [[ "$incluir_turbo" == "1" ]]; then
+        for f in "$TP_CONF" "$TP_LINK"; do [[ -e "$f" || -L "$f" ]] && nginxs+=("$f"); done
+    fi
+    local default_panel=0
+    if grep -qsE 'root[[:space:]]+/var/www/html/(cp|app)|xpanel' /etc/nginx/sites-available/default; then
+        default_panel=1
+    fi
+    for f in /etc/cron.d/*; do
+        [[ -f "$f" ]] || continue
+        if grep -qsiE 'xpanel|x-ui|tx-ui|/var/www/html|/usr/local/x-ui' "$f"; then crones+=("$f")
+        elif [[ "$incluir_turbo" == "1" ]] && grep -qsi 'turbopanel' "$f"; then crones+=("$f"); fi
+    done
+    local cron_root_lineas=0
+    if crontab -l >/dev/null 2>&1; then
+        cron_root_lineas="$(crontab -l 2>/dev/null | grep -ciE 'xpanel|x-ui|tx-ui|/var/www/html|/usr/local/x-ui' || true)"
+        [[ "$incluir_turbo" == "1" ]] && cron_root_lineas=$((cron_root_lineas + $(crontab -l 2>/dev/null | grep -ci 'turbopanel' || true)))
+    fi
+    for f in /etc/letsencrypt/renewal-hooks/pre/xraypro-xpanel.sh \
+             /etc/letsencrypt/renewal-hooks/post/xraypro-xpanel.sh \
+             /etc/letsencrypt/renewal-hooks/deploy/xraypro-xpanel.sh \
+             /etc/letsencrypt/renewal-hooks/deploy/xraypro-panel.sh; do
+        [[ -e "$f" ]] && hooks+=("$f")
+    done
+    if [[ "$incluir_turbo" == "1" ]]; then
+        for f in /etc/letsencrypt/renewal-hooks/pre/xraypro-turbopanel.sh \
+                 /etc/letsencrypt/renewal-hooks/post/xraypro-turbopanel.sh \
+                 /etc/letsencrypt/renewal-hooks/deploy/xraypro-turbopanel.sh; do
+            [[ -e "$f" ]] && hooks+=("$f")
+        done
+    fi
+    if command -v docker >/dev/null 2>&1; then
+        while IFS= read -r c; do [[ -n "$c" ]] && contenedores+=("$c"); done < <(
+            docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null \
+              | grep -iE 'xpanel|x-ui|tx-ui|sing-box|turbopanel' | awk '{print $1}')
+    fi
+    for f in /etc/sudoers.d/*; do
+        [[ -f "$f" ]] && grep -qsiE 'xpanel|/var/www/html' "$f" && sudoers+=("$f")
+    done
+    local db_xpanel=""
+    db_xpanel="$(xpanel_env_val DB_DATABASE 2>/dev/null)"
+    [[ "$db_xpanel" =~ ^xpanel ]] || db_xpanel=""
+
+    echo
+    render_card magenta "SE BORRARÁ EXACTAMENTE ESTO" \
+        "Servicios systemd: ${unidades[*]:-ninguno}" \
+        "Contenedores Docker de panel: ${contenedores[*]:-ninguno}" \
+        "Bloques nginx: ${nginxs[*]:-ninguno}$([[ "$default_panel" == "1" ]] && echo ' + default contaminado (se desactiva y se deja limpio)')" \
+        "Carpetas/archivos: ${rutas[*]:-ninguno}" \
+        "Crones: ${crones[*]:-ninguno} (líneas en crontab root: $cron_root_lineas)" \
+        "Hooks SSL: ${hooks[*]:-ninguno}" \
+        "Sudoers de panel: ${sudoers[*]:-ninguno}" \
+        "Base de datos MariaDB: ${db_xpanel:-ninguna}" \
+        "Paquetes huérfanos: $([[ "$huerfanos" == "1" ]] && echo 'sí (apt autoremove)' || echo no)" \
+        "Datos XRAYPRO (usuarios/inbounds): $([[ "$borrar_datos" == "1" ]] && echo 'SÍ, se borran' || echo 'NO se tocan')" \
+        "SSH, root y red: NO se tocan nunca"
+    read -rp "Escribe BORRAR para ejecutar la limpieza: " r
+    [[ "$r" == "BORRAR" ]] || { info "Cancelado. No se tocó nada."; return; }
+
+    # --- respaldo previo en /root (si falla, no se borra nada) ---
+    local fecha bk staging
+    fecha="$(date +%Y%m%d-%H%M%S)"
+    bk="/root/xraypro-limpieza-antes-borrar-$fecha.tar.gz"
+    staging="$(mktemp -d /root/.limpieza-$fecha.XXXXXX)" || { err "No pude crear carpeta de respaldo."; return; }
+    {
+        echo "Limpieza XRAYPRO $XRAYPRO_VERSION — $fecha"
+        echo "Servicios: ${unidades[*]:-}"; echo "Contenedores: ${contenedores[*]:-}"
+        echo "Nginx: ${nginxs[*]:-} default_panel=$default_panel"
+        echo "Rutas: ${rutas[*]:-}"; echo "Crones: ${crones[*]:-}"
+        echo "Hooks: ${hooks[*]:-}"; echo "Sudoers: ${sudoers[*]:-}"
+        echo "BD: $db_xpanel huerfanos=$huerfanos borrar_datos=$borrar_datos turbo=$incluir_turbo"
+    } > "$staging/manifiesto.txt"
+    crontab -l > "$staging/crontab-root.txt" 2>/dev/null || true
+    ss -tulnp > "$staging/puertos-antes.txt" 2>/dev/null || true
+    systemctl list-units --type=service --state=running --no-pager > "$staging/servicios-antes.txt" 2>/dev/null || true
+    local respaldo=("$staging")
+    for f in "${rutas[@]:-}" "${nginxs[@]:-}" "${crones[@]:-}" "${hooks[@]:-}" "${sudoers[@]:-}"; do
+        [[ -n "$f" && -e "$f" ]] && respaldo+=("$f")
+    done
+    [[ -e /etc/nginx/sites-available/default ]] && respaldo+=(/etc/nginx/sites-available/default)
+    [[ "$borrar_datos" == "1" && -e "$DATA_FILE" ]] && respaldo+=("$DATA_FILE")
+    for u in "${unidades[@]:-}"; do
+        [[ -n "$u" && -e "/etc/systemd/system/$u.service" ]] && respaldo+=("/etc/systemd/system/$u.service")
+    done
+    if ! tar -czf "$bk" --ignore-failed-read "${respaldo[@]}" 2>/dev/null; then
+        err "El respaldo falló; no se borró nada. Revisa espacio en /root."
+        rm -rf "$staging"; return
+    fi
+    rm -rf "$staging"
+    ok "Respaldo previo: $bk"
+
+    # --- ejecutar ---
+    for c in "${contenedores[@]:-}"; do
+        [[ -n "$c" ]] && { docker stop "$c" >/dev/null 2>&1; docker rm "$c" >/dev/null 2>&1; }
+    done
+    for u in "${unidades[@]:-}"; do
+        [[ -n "$u" ]] || continue
+        systemctl stop "$u" 2>/dev/null || true
+        systemctl disable "$u" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/$u.service"
+    done
+    pkill -f 'sb_xpanel|/usr/local/x-ui/x-ui' 2>/dev/null || true
+    for f in "${nginxs[@]:-}" "${crones[@]:-}" "${hooks[@]:-}" "${sudoers[@]:-}"; do
+        [[ -n "$f" ]] && rm -rf "$f"
+    done
+    if [[ "$default_panel" == "1" ]]; then
+        rm -f /etc/nginx/sites-enabled/default
+        cat > /etc/nginx/sites-available/default <<'NGINX'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    root /var/www/html;
+    location / { return 404; }
+}
+NGINX
+    fi
+    if [[ "$cron_root_lineas" -gt 0 ]]; then
+        local patron='xpanel|x-ui|tx-ui|/var/www/html|/usr/local/x-ui'
+        [[ "$incluir_turbo" == "1" ]] && patron="$patron|turbopanel"
+        crontab -l 2>/dev/null | grep -viE "$patron" | crontab - 2>/dev/null || true
+    fi
+    for f in "${rutas[@]:-}"; do [[ -n "$f" ]] && rm -rf "$f"; done
+    rm -f "$BASE_DIR/panel_mode" "$BASE_DIR/panel_cred.txt" \
+          "$BASE_DIR/panel_domain.txt" "$BASE_DIR/panel_path.txt"
+    if [[ -n "$db_xpanel" ]] && command -v mysql >/dev/null 2>&1; then
+        mysql -e "DROP DATABASE IF EXISTS \`$db_xpanel\`;" 2>/dev/null \
+            && ok "Base de datos $db_xpanel borrada." \
+            || warn "No pude borrar la BD $db_xpanel (queda en MariaDB, sin panel)."
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl reset-failed 2>/dev/null || true
+    if command -v nginx >/dev/null 2>&1; then
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+        else
+            warn "nginx -t no validó; revisa con: nginx -t"
+        fi
+    fi
+    # El script vuelve a mandar: su Xray y su chequeo 89 quedan habilitados.
+    systemctl enable xray xraypro-check >/dev/null 2>&1 || true
+    if [[ "$borrar_datos" == "1" ]]; then
+        printf '{"checkPort": 89, "domain": "", "telegram": {"token": "", "chatId": ""}, "inbounds": []}\n' > "$DATA_FILE"
+        apply_config || true
+    else
+        systemctl restart xray 2>/dev/null || true
+        systemctl restart xraypro-check 2>/dev/null || true
+    fi
+    if [[ "$huerfanos" == "1" ]]; then
+        info "Quitando paquetes huérfanos (apt autoremove)..."
+        DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 2>&1 | tail -3
+    fi
+
+    # --- resultado: puertos y servicios ---
+    local lineas=() pt ocupante
+    for pt in 80 443 89 8081 8082 8083 8787; do
+        ocupante="$(xpanel_puerto_ocupante "$pt" 2>/dev/null)"
+        lineas+=("Puerto $pt: $([[ -n "$ocupante" ]] && echo "ocupado por $ocupante" || echo libre)")
+    done
+    lineas+=("SSH: $(marca_estado "$(systemctl is-active ssh 2>/dev/null || systemctl is-active sshd 2>/dev/null)")")
+    lineas+=("Xray (script): $(marca_estado "$(systemctl is-active xray 2>/dev/null)")")
+    lineas+=("Chequeo 89 (script): $(marca_estado "$(systemctl is-active xraypro-check 2>/dev/null)")")
+    lineas+=("nginx: $(marca_estado "$(systemctl is-active nginx 2>/dev/null)")")
+    lineas+=("Respaldo: $bk")
+    lineas+=("Siguiente paso: Panel web > 1) TURBO PANEL > 1) Instalar")
+    render_card magenta "VPS LIMPIA — SOLO XRAYPRO" "${lineas[@]}"
+    info "Servicios activos ahora:"
+    systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null \
+        | awk '{print "  " $1}' | head -25
+}
+
 submenu_herramientas() {
     while true; do
         render_submenu magenta "HERRAMIENTAS" \
@@ -6621,7 +6834,8 @@ submenu_herramientas() {
             "7) Cambiar nombre del servidor" \
             "8) Auto iniciar el panel al entrar" \
             "9) Reiniciar el VPS" \
-            "10) Pasar la VPS a root (contraseña)"
+            "10) Pasar la VPS a root (contraseña)" \
+            "11) Limpiar VPS (borrar instalaciones anteriores)"
         read -rp "Elige: " op
         case "$op" in
             1) tool_puertos ;;
@@ -6634,6 +6848,7 @@ submenu_herramientas() {
             8) tool_autorun ;;
             9) read -rp "¿Reiniciar el VPS ahora? [s/N]: " r; [[ "$r" == "s" ]] && reboot ;;
             10) tool_root ;;
+            11) tool_limpiar_vps ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
