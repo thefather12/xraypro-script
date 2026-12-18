@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.33"
+XRAYPRO_VERSION="5.34"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1577,6 +1577,14 @@ xpanel_servicio_pausable() {  # proceso servicio_cgroup
     esac
 }
 
+
+# Contenedores Docker que publican el puerto 80 del host: lineas "id nombre".
+xpanel_docker_contenedores_80() {
+    command -v docker >/dev/null 2>&1 || return 1
+    docker ps --format '{{.ID}}\t{{.Names}}\t{{.Ports}}' 2>/dev/null | \
+        awk -F'\t' '$3 ~ /(^|[^0-9])80->/ {print $1, $2}'
+}
+
 # ¿Algún bloque server escucha en el 80? alcance: default|panel|cualquiera
 xpanel_nginx_escucha_80() {  # conf alcance
     [[ -n "$1" && -f "$1" ]] || return 1
@@ -1786,6 +1794,7 @@ xpanel_ssl_aplicar() {  # cert key dominio [sin-arrancar]
 
 # Servicios pausados por el flujo SSL; el trap los restaura siempre.
 XPANEL_SSL_PAUSADOS=()
+XPANEL_SSL_DOCKER_PAUSADOS=()
 XPANEL_SSL_NGINX_PAUSADO=0
 
 xpanel_ssl_restaurar() {
@@ -1798,6 +1807,15 @@ xpanel_ssl_restaurar() {
             || warn "No pude restaurar $svc; enciéndelo con: systemctl start $svc"
     done
     XPANEL_SSL_PAUSADOS=()
+    local cont
+    for cont in "${XPANEL_SSL_DOCKER_PAUSADOS[@]:-}"; do
+        [[ -n "$cont" ]] || continue
+        info "Restaurando el contenedor Docker $cont..."
+        docker start "$cont" >/dev/null 2>&1 \
+            && ok "Contenedor $cont restaurado." \
+            || warn "No pude restaurar el contenedor $cont; enciéndelo con: docker start $cont"
+    done
+    XPANEL_SSL_DOCKER_PAUSADOS=()
     if [[ "$XPANEL_SSL_NGINX_PAUSADO" == "1" ]]; then
         XPANEL_SSL_NGINX_PAUSADO=0
         systemctl start nginx 2>/dev/null || true
@@ -1839,13 +1857,25 @@ HOOK
     fi
     {
         echo '#!/bin/bash'
-        for svc in "${svcs[@]:-}"; do [[ -n "$svc" ]] && echo "systemctl stop $svc 2>/dev/null || true"; done
+        for svc in "${svcs[@]:-}"; do
+            [[ -n "$svc" ]] || continue
+            case "$svc" in
+                docker:*) echo "docker stop ${svc#docker:} >/dev/null 2>&1 || true" ;;
+                *) echo "systemctl stop $svc 2>/dev/null || true" ;;
+            esac
+        done
         [[ "$nginx80" == "1" ]] && echo 'systemctl stop nginx 2>/dev/null || true'
         echo 'exit 0'
     } > /etc/letsencrypt/renewal-hooks/pre/xraypro-xpanel.sh
     {
         echo '#!/bin/bash'
-        for svc in "${svcs[@]:-}"; do [[ -n "$svc" ]] && echo "systemctl start $svc 2>/dev/null || true"; done
+        for svc in "${svcs[@]:-}"; do
+            [[ -n "$svc" ]] || continue
+            case "$svc" in
+                docker:*) echo "docker start ${svc#docker:} >/dev/null 2>&1 || true" ;;
+                *) echo "systemctl start $svc 2>/dev/null || true" ;;
+            esac
+        done
         [[ "$nginx80" == "1" ]] && echo 'systemctl start nginx 2>/dev/null || true'
         echo 'exit 0'
     } > /etc/letsencrypt/renewal-hooks/post/xraypro-xpanel.sh
@@ -1888,7 +1918,7 @@ xpanel_ssl_letsencrypt() {
     fi
 
     # ¿Quién ocupa el 80? certbot standalone lo necesita libre.
-    local ocupantes proc pid svc_cg svc pausar=() no_pausables=() nginx_ocupa=0
+    local ocupantes proc pid svc_cg svc pausar=() no_pausables=() nginx_ocupa=0 docker_ocupa=0 pausar_docker=()
     ocupantes="$(xpanel_puerto_ocupantes 80)"
     if [[ -n "$ocupantes" ]]; then
         warn "El puerto 80 está ocupado; Let's Encrypt lo necesita libre unos segundos:"
@@ -1899,6 +1929,10 @@ xpanel_ssl_letsencrypt() {
             if [[ "$proc" == "nginx" && "$svc_cg" == "nginx" ]] \
                && systemctl is-active --quiet nginx; then
                 nginx_ocupa=1
+                continue
+            fi
+            if [[ "$proc" == "docker-proxy" || "$svc_cg" == "docker" ]]; then
+                docker_ocupa=1
                 continue
             fi
             svc="$(xpanel_servicio_pausable "$proc" "$svc_cg")"
@@ -1920,6 +1954,24 @@ xpanel_ssl_letsencrypt() {
         info "El puerto 80 está libre."
     fi
 
+    if [[ "$docker_ocupa" == "1" ]]; then
+        local contenedores cid cnombre
+        contenedores="$(xpanel_docker_contenedores_80)"
+        if [[ -n "$contenedores" ]]; then
+            warn "El puerto 80 lo publica Docker. Contenedor(es) que lo usan:"
+            while read -r cid cnombre; do
+                [[ -n "$cnombre" ]] || continue
+                echo "  - contenedor $cnombre ($cid)"
+                case " ${pausar_docker[*]:-} " in *" $cnombre "*) ;; *) pausar_docker+=("$cnombre") ;; esac
+            done <<< "$contenedores"
+        else
+            warn "No pude aislar el contenedor Docker que publica el 80."
+            warn "La alternativa es pausar el servicio docker completo unos segundos:"
+            warn "TODOS los contenedores se pausan y se restaura el servicio al terminar."
+            case " ${pausar[*]:-} " in *" docker "*) ;; *) pausar+=("docker") ;; esac
+        fi
+    fi
+
     if [[ ${#no_pausables[@]} -gt 0 ]]; then
         err "No pauso esto porque no sé si es seguro (nunca mato procesos):"
         local np; for np in "${no_pausables[@]}"; do echo "  - $np"; done
@@ -1928,8 +1980,11 @@ xpanel_ssl_letsencrypt() {
         return
     fi
 
-    if [[ ${#pausar[@]} -gt 0 || "$nginx_ocupa" == "1" ]]; then
-        local lista="${pausar[*]:-}"
+    if [[ ${#pausar[@]} -gt 0 || ${#pausar_docker[@]} -gt 0 || "$nginx_ocupa" == "1" ]]; then
+        local lista="${pausar[*]:-}" cdocker
+        for cdocker in "${pausar_docker[@]:-}"; do
+            [[ -n "$cdocker" ]] && lista="${lista:+$lista + }contenedor Docker $cdocker"
+        done
         [[ "$nginx_ocupa" == "1" ]] && lista="${lista:+$lista + }nginx (el del panel)"
         warn "Para emitir el certificado hay que pausar: $lista"
         warn "Solo durante la emisión (segundos); se restaura SIEMPRE al terminar, salga bien o mal."
@@ -1938,6 +1993,7 @@ xpanel_ssl_letsencrypt() {
     fi
 
     XPANEL_SSL_PAUSADOS=()
+    XPANEL_SSL_DOCKER_PAUSADOS=()
     XPANEL_SSL_NGINX_PAUSADO=0
     trap 'xpanel_ssl_restaurar; trap - INT TERM EXIT; return 130' INT TERM
     trap 'xpanel_ssl_restaurar' EXIT
@@ -1949,6 +2005,17 @@ xpanel_ssl_letsencrypt() {
             XPANEL_SSL_PAUSADOS+=("$svc2")
         else
             err "No pude pausar $svc2; restauro lo pausado y cancelo."
+            xpanel_ssl_restaurar; trap - INT TERM EXIT; return
+        fi
+    done
+    local cont2
+    for cont2 in "${pausar_docker[@]:-}"; do
+        [[ -n "$cont2" ]] || continue
+        info "Pausando el contenedor Docker $cont2..."
+        if docker stop "$cont2" >/dev/null 2>&1; then
+            XPANEL_SSL_DOCKER_PAUSADOS+=("$cont2")
+        else
+            err "No pude pausar el contenedor $cont2; restauro lo pausado y cancelo."
             xpanel_ssl_restaurar; trap - INT TERM EXIT; return
         fi
     done
@@ -1994,7 +2061,11 @@ xpanel_ssl_letsencrypt() {
         xpanel_ssl_arrancar_nginx
         return
     fi
-    xpanel_ssl_hooks_renovacion "$nginx80" "${XPANEL_SSL_PAUSADOS[@]:-}"
+    local hooks_args=("${XPANEL_SSL_PAUSADOS[@]:-}") hc
+    for hc in "${XPANEL_SSL_DOCKER_PAUSADOS[@]:-}"; do
+        [[ -n "$hc" ]] && hooks_args+=("docker:$hc")
+    done
+    xpanel_ssl_hooks_renovacion "$nginx80" "${hooks_args[@]:-}"
     xpanel_ssl_restaurar; trap - INT TERM EXIT
     if xpanel_ssl_arrancar_nginx; then
         ok "SSL activo en el panel: $(xpanel_url)"
