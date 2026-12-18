@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.25"
+XRAYPRO_VERSION="5.26"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -4805,6 +4805,7 @@ create_inbound() {
             read -rp "Host (ej. www.msftconnecttest.com): " host
             [[ "$network" == "xhttp" && "$protocol" == "vless" ]] && path="/xhttp"
             read -rp "Ruta (path) [$path]: " _p; path="${_p:-$path}"
+            [[ "$path" != /* ]] && path="/$path"
         fi
     fi
     render_card cyan "RESUMEN DEL INBOUND" \
@@ -4815,6 +4816,7 @@ create_inbound() {
     read -rp "Nombre del inbound [${protocol}-${port}]: " tag; tag="${tag:-${protocol}-${port}}"
     local dest=""
     if [[ "$security" == "reality" ]]; then
+        ok "Reality va en el Gen v2.2: pega el enlace del usuario y se llena solo."
         read -rp "Destino Reality [www.microsoft.com:443]: " dest; dest="${dest:-www.microsoft.com:443}"
     fi
     local vdec="" venc=""
@@ -4945,7 +4947,10 @@ for ib in data.get("inbounds", []):
         elif ib["protocol"] == "trojan":
             clients.append({"password": c["uuid"], "email": c["name"]})
         else:
-            clients.append({"id": c["uuid"], "email": c["name"]})
+            _cl = {"id": c["uuid"], "email": c["name"]}
+            if ib["protocol"] == "vless" and ib.get("security") == "reality" and ib.get("network", "xhttp") == "tcp":
+                _cl["flow"] = "xtls-rprx-vision"
+            clients.append(_cl)
     if ib["protocol"] == "vmess":
         settings = {"clients": clients}
     elif ib["protocol"] == "vless":
@@ -4964,6 +4969,9 @@ for ib in data.get("inbounds", []):
     else:
         settings = {"clients": clients}
     net = ib.get("network", "xhttp")
+    _path = ib.get("path", "/") or "/"
+    if not _path.startswith("/"):
+        _path = "/" + _path
     stream = {"network": net, "security": "none"}
     if ib.get("security") == "reality":
         dest = ib.get("realityDest", "www.microsoft.com:443")
@@ -4984,12 +4992,12 @@ for ib in data.get("inbounds", []):
         }]}
     if net == "xhttp":
         stream["xhttpSettings"] = {
-            "host": ib.get("host", ""), "path": ib.get("path", "/"),
+            "host": ib.get("host", ""), "path": _path,
             "mode": ib.get("mode", "packet-up"),
             "extra": {"xmux": {"hKeepAlivePeriod": 15}},
         }
     elif net == "ws":
-        stream["wsSettings"] = {"host": ib.get("host", ""), "path": ib.get("path", "/")}
+        stream["wsSettings"] = {"host": ib.get("host", ""), "path": _path}
     elif net == "tcp":
         stream["tcpSettings"] = {"header": {"type": "none"}}
     inbounds.append({
