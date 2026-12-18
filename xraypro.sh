@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.37"
+XRAYPRO_VERSION="5.38"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2304,22 +2304,142 @@ EOF
 }
 
 
-# HTTP 500 de Laravel por permisos: storage/bootstrap no escribibles por www-data
-# (file_put_contents .../storage/framework/views Permission denied).
-# Solo permisos y caché de vistas; no toca datos ni BD.
+# HTTP 500 de Laravel por permisos: storage/bootstrap no escribibles por el
+# usuario real del pool PHP-FPM (file_put_contents .../views Permission denied).
+# No asume www-data: detecta el pool, revisa la cadena de carpetas padre,
+# verifica escritura real como ese usuario y solo dice OK si /login deja el 500.
+xpanel_php_pool_usuario() {  # -> "usuario grupo" del pool PHP-FPM activo
+    local linea usuario grupo conf unidad
+    # 1) Proceso worker real: "php-fpm: pool www" corre como el usuario del pool.
+    linea="$(ps -eo user=,args= 2>/dev/null | grep -m1 '[p]hp-fpm: pool' || true)"
+    if [[ -n "$linea" ]]; then
+        usuario="$(echo "$linea" | awk '{print $1}')"
+        if [[ -n "$usuario" ]] && id "$usuario" >/dev/null 2>&1; then
+            grupo="$(id -gn "$usuario" 2>/dev/null)"
+            echo "$usuario ${grupo:-$usuario}"; return
+        fi
+    fi
+    # 2) Config del pool: user/group en /etc/php/*/fpm/pool.d/*.conf
+    for conf in /etc/php/*/fpm/pool.d/*.conf; do
+        [[ -f "$conf" ]] || continue
+        usuario="$(grep -E '^[[:space:]]*user[[:space:]]*=' "$conf" | tail -1 | cut -d= -f2 | tr -d ' \t\r')"
+        grupo="$(grep -E '^[[:space:]]*group[[:space:]]*=' "$conf" | tail -1 | cut -d= -f2 | tr -d ' \t\r')"
+        if [[ -n "$usuario" ]] && id "$usuario" >/dev/null 2>&1; then
+            [[ -n "$grupo" ]] && getent group "$grupo" >/dev/null 2>&1 || grupo="$(id -gn "$usuario" 2>/dev/null)"
+            echo "$usuario ${grupo:-$usuario}"; return
+        fi
+    done
+    # 3) User= de la unidad systemd, si lo trae.
+    unidad="$(xpanel_php_unit)"
+    if [[ -n "$unidad" ]]; then
+        usuario="$(systemctl show "$unidad" -p User --value 2>/dev/null)"
+        if [[ -n "$usuario" ]] && id "$usuario" >/dev/null 2>&1; then
+            grupo="$(id -gn "$usuario" 2>/dev/null)"
+            echo "$usuario ${grupo:-$usuario}"; return
+        fi
+    fi
+    # 4) Último recurso, solo si existe.
+    if id www-data >/dev/null 2>&1; then echo "www-data www-data"; return; fi
+    echo ""
+}
+
+xpanel_mostrar_cadena_permisos() {  # ruta
+    local ruta="$1" parte acumulado=""
+    if command -v namei >/dev/null 2>&1; then
+        namei -l "$ruta" 2>/dev/null | sed 's/^/  /'
+    else
+        ls -ld / 2>/dev/null | sed 's/^/  /'
+        local IFS='/'
+        for parte in $ruta; do
+            [[ -z "$parte" ]] && continue
+            acumulado="$acumulado/$parte"
+            ls -ld "$acumulado" 2>/dev/null | sed 's/^/  /'
+        done
+    fi
+    [[ -L "$ruta" ]] && echo "  (enlace simbólico -> $(readlink -f "$ruta" 2>/dev/null))"
+}
+
+xpanel_probar_escritura() {  # usuario carpeta -> 0 si puede escribir de verdad
+    local usuario="$1" carpeta="$2" prueba="$2/.xraypro-prueba-escritura"
+    rm -f "$prueba" 2>/dev/null
+    if command -v sudo >/dev/null 2>&1; then
+        sudo -u "$usuario" sh -c 'touch "$1" && rm -f "$1"' _ "$prueba" 2>/dev/null && return 0
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$usuario" -- sh -c 'touch "$1" && rm -f "$1"' _ "$prueba" 2>/dev/null && return 0
+    fi
+    su -s /bin/sh "$usuario" -c "touch '$prueba' && rm -f '$prueba'" 2>/dev/null
+}
+
 xpanel_reparar_permisos_laravel() {
-    local app=/var/www/html/app puerto="${1:-}" unidad
+    local app=/var/www/html/app puerto="${1:-}" unidad pool usuario grupo
+    local storage_real bootstrap_real vistas codigo="" parte acumulado
     if [[ ! -d "$app" ]]; then
         err "No encontré la app Laravel en $app; reinstala el panel con la opción 1."
         return 1
     fi
-    info "Reparando permisos de Laravel (storage y bootstrap/cache)..."
+    pool="$(xpanel_php_pool_usuario)"
+    usuario="${pool%% *}"; grupo="${pool#* }"
+    if [[ -z "$usuario" ]] || ! id "$usuario" >/dev/null 2>&1; then
+        err "No pude detectar el usuario del pool PHP-FPM; no toco permisos a ciegas."
+        ps -eo user,args 2>/dev/null | grep '[p]hp-fpm' | sed 's/^/  /'
+        return 1
+    fi
+    [[ -n "$grupo" ]] && getent group "$grupo" >/dev/null 2>&1 || grupo="$(id -gn "$usuario")"
+    info "Usuario real de PHP-FPM: $usuario (grupo $grupo). Reparando permisos de Laravel..."
     mkdir -p "$app/storage/framework/views" "$app/storage/framework/cache" \
         "$app/storage/framework/sessions" "$app/storage/logs" "$app/bootstrap/cache"
+    # Si storage/bootstrap son enlaces, trabajar sobre el destino real.
+    storage_real="$(readlink -f "$app/storage" 2>/dev/null || echo "$app/storage")"
+    bootstrap_real="$(readlink -f "$app/bootstrap/cache" 2>/dev/null || echo "$app/bootstrap/cache")"
+    vistas="$storage_real/framework/views"
+    mkdir -p "$vistas" "$storage_real/framework/cache" "$storage_real/framework/sessions" \
+        "$storage_real/logs" "$bootstrap_real"
+    echo "Cadena de permisos hasta las vistas (antes):"
+    xpanel_mostrar_cadena_permisos "$vistas"
+    # Carpetas padre: el usuario del pool necesita poder ATRAVESARLAS (x).
+    # Sin x en cualquier padre, el chown de storage no sirve de nada.
+    acumulado=""
+    local IFS='/'
+    for parte in $app; do
+        [[ -z "$parte" ]] && continue
+        acumulado="$acumulado/$parte"
+        [[ -d "$acumulado" ]] && chmod a+x "$acumulado" 2>/dev/null
+    done
+    unset IFS
+    chmod a+x "$app" 2>/dev/null
     # Vistas compiladas viejas (con dueño equivocado) fuera; se regeneran solas.
-    rm -f "$app"/storage/framework/views/*.php 2>/dev/null
-    chown -R www-data:www-data "$app/storage" "$app/bootstrap/cache"
-    chmod -R 775 "$app/storage" "$app/bootstrap/cache"
+    rm -f "$vistas"/*.php 2>/dev/null
+    chown -R "$usuario:$grupo" "$storage_real" "$bootstrap_real"
+    find "$storage_real" "$bootstrap_real" -type d -exec chmod 775 {} + 2>/dev/null
+    find "$storage_real" "$bootstrap_real" -type f -exec chmod 664 {} + 2>/dev/null
+    # El .env debe poder leerlo el pool (si quedó root 600, Laravel también falla).
+    if [[ -f "$app/.env" ]]; then
+        chgrp "$grupo" "$app/.env" 2>/dev/null; chmod 640 "$app/.env" 2>/dev/null
+    fi
+    # ¿Montaje de solo lectura? Entonces ningún chmod lo arregla.
+    if command -v findmnt >/dev/null 2>&1; then
+        local opciones_montaje
+        opciones_montaje="$(findmnt -no OPTIONS --target "$vistas" 2>/dev/null | head -1)"
+        case ",$opciones_montaje," in
+            *,ro,*) err "La ruta está en un montaje de SOLO LECTURA ($opciones_montaje); hay que remontar rw." ;;
+        esac
+    fi
+    # AppArmor: solo revisar y avisar, nunca desactivarlo a ciegas.
+    if command -v aa-status >/dev/null 2>&1 && aa-status --enabled 2>/dev/null; then
+        local denegado
+        denegado="$(journalctl -k --no-pager -n 200 2>/dev/null | grep -i 'apparmor.*DENIED' | tail -1)"
+        [[ -n "$denegado" ]] && warn "AppArmor activo con denegaciones recientes: $denegado"
+    fi
+    # Verificación real: escribir como el usuario del pool, no solo mirar permisos.
+    if xpanel_probar_escritura "$usuario" "$vistas"; then
+        ok "Escritura verificada como $usuario en $vistas"
+    else
+        err "Sigue sin poder escribir como $usuario en $vistas"
+        echo "Cadena de permisos (después):"
+        xpanel_mostrar_cadena_permisos "$vistas"
+        command -v getfacl >/dev/null 2>&1 && getfacl -p "$vistas" 2>/dev/null | sed 's/^/  /'
+    fi
     unidad="$(xpanel_php_unit)"
     if [[ -n "$unidad" ]]; then
         systemctl restart "$unidad" 2>/dev/null \
@@ -2328,7 +2448,19 @@ xpanel_reparar_permisos_laravel() {
     fi
     sleep 1
     if [[ "$puerto" =~ ^[0-9]+$ ]]; then
-        echo "Prueba local: 127.0.0.1:$puerto/login -> $(xpanel_diag_curl "$puerto")"
+        codigo="$(xpanel_diag_curl "$puerto")"
+        echo "Prueba local: 127.0.0.1:$puerto/login -> $codigo"
+    fi
+    if [[ "$codigo" == 500* ]]; then
+        err "El panel SIGUE en 500 tras reparar permisos. Evidencia para foto:"
+        echo "  Usuario PHP-FPM: $usuario:$grupo"
+        xpanel_mostrar_cadena_permisos "$vistas"
+        ls -ld "$storage_real" "$bootstrap_real" 2>/dev/null | sed 's/^/  /'
+        echo "  Última línea del log nginx:"
+        tail -n 50 /var/log/nginx/error.log 2>/dev/null | grep -E 'Permission denied|PHP Fatal|FastCGI' | tail -1 | sed 's/^/  /'
+        echo "  Última línea del log Laravel:"
+        tail -n 5 "$storage_real"/logs/*.log 2>/dev/null | tail -5 | sed 's/^/  /'
+        return 1
     fi
     ok "Permisos reparados. Panel: $(xpanel_url)"
 }
@@ -2550,7 +2682,7 @@ PYEOF
         local codigo_diag; codigo_diag="$(xpanel_diag_curl "$destino")"
         ok "El puerto $destino coincide y algo escucha ahí; prueba local: $codigo_diag"
         if [[ "$codigo_diag" == 500* ]]; then
-            warn "HTTP 500: casi seguro permisos de Laravel (storage no escribible por www-data)."
+            warn "HTTP 500: casi seguro permisos de Laravel (storage no escribible por el usuario de PHP-FPM)."
             read -rp "¿Reparar permisos de storage/bootstrap y probar de nuevo? [s/N]: " r
             [[ "$r" =~ ^[sS]$ ]] && xpanel_reparar_permisos_laravel "$destino" || info "Sin cambios."
             return
