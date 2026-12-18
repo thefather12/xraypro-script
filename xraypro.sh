@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.23"
+XRAYPRO_VERSION="5.24"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -4693,6 +4693,63 @@ json.dump(data, open(f, "w"), indent=2)
 PY
 }
 
+
+# Genera par ML-KEM-768 para VLESS sin TLS con el binario Xray.
+# Imprime "decryption<TAB>encryption" o nada si no soporta vlessenc.
+vlessenc_pair() {
+    "$XRAY_BIN" vlessenc 2>/dev/null | python3 -c '
+import sys, re
+txt = sys.stdin.read()
+pairs = re.findall(r"\"decryption\":\s*\"([^\"]+)\"\s*\n\s*\"encryption\":\s*\"([^\"]+)\"", txt)
+if pairs:
+    d, e = pairs[-1]
+    print(d + chr(9) + e)
+'
+}
+
+# Inbounds predefinidos ordenados: VMess/VLESS/Trojan en WS, XHTTP y TCP-TLS.
+create_preset_inbounds() {
+    read -rp "Puerto inicial [10001]: " base; base="${base:-10001}"
+    local pair dec="" enc=""
+    pair="$(vlessenc_pair)"
+    if [[ -n "$pair" ]]; then IFS=$'\t' read -r dec enc <<< "$pair"; fi
+    local result
+    result="$(python3 - "$DATA_FILE" "$base" "$dec" "$enc" <<'PY'
+import json, sys
+f, base, dec, enc = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+data = json.load(open(f))
+ports = {ib["port"] for ib in data["inbounds"]}
+tags = {ib["tag"] for ib in data["inbounds"]}
+defs = []
+for proto, path in (("vmess","/vmess"),("vless","/vless"),("trojan","/trojan")):
+    defs.append((proto, "ws", "none", path))
+    defs.append((proto, "xhttp", "none", "/xhttp" if proto=="vless" else "/xhttp-"+proto))
+    defs.append((proto, "tcp", "tls", "/"))
+created = []
+for i, (proto, net, sec, path) in enumerate(defs):
+    port = base + i
+    tag = f"{proto}-{net}" + ("-tls" if sec == "tls" else "")
+    if port in ports or tag in tags:
+        continue
+    ib = {"tag": tag, "protocol": proto, "network": net, "port": port,
+          "host": "", "path": path, "mode": "auto", "padding": "default",
+          "clients": [], "security": sec}
+    if proto == "vless" and sec == "none" and dec:
+        ib["vlessDecryption"] = dec; ib["vlessEncryption"] = enc
+    data["inbounds"].append(ib); created.append(f"{tag} :{port}")
+json.dump(data, open(f, "w"), indent=2)
+print("\n".join(created) if created else "NINGUNO")
+PY
+)"
+    if [[ "$result" == "NINGUNO" ]]; then
+        warn "No se creó ninguno: esos puertos/nombres ya existen."
+        return
+    fi
+    ok "Inbounds predefinidos creados:"
+    echo "$result"
+    apply_config
+}
+
 create_inbound() {
     render_submenu yellow "CREAR INBOUND · PROTOCOLO" \
         "1) VMess" "2) VLESS" "3) Trojan" "4) Shadowsocks" "5) SOCKS" "6) HTTP"
@@ -4703,7 +4760,7 @@ create_inbound() {
         4) protocol="shadowsocks" ;; 5) protocol="socks" ;;
         6) protocol="http" ;; *) protocol="vmess" ;;
     esac
-    local network="tcp" security="none" host="" path="/" xmode="packet-up" xpadding="default"
+    local network="tcp" security="none" host="" path="/$protocol" xmode="auto" xpadding="default"
     if [[ "$protocol" != "shadowsocks" && "$protocol" != "socks" && "$protocol" != "http" ]]; then
         render_submenu yellow "CREAR INBOUND · TRANSPORTE" \
             "1) XHTTP" "2) WebSocket" "3) TCP" "4) gRPC" "5) HTTPUpgrade" "6) mKCP"
@@ -4727,10 +4784,10 @@ create_inbound() {
         fi
         if [[ "$network" == "xhttp" ]]; then
             render_submenu yellow "CREAR INBOUND · MODE XHTTP" \
-                "1) packet-up" "2) auto" "3) stream-up" "4) stream-one"
+                "1) auto (recomendado)" "2) packet-up" "3) stream-up" "4) stream-one"
             read -rp "Elige [1]: " md; md="${md:-1}"
             case "$md" in
-                2) xmode="auto" ;; 3) xmode="stream-up" ;; 4) xmode="stream-one" ;; *) xmode="packet-up" ;;
+                2) xmode="packet-up" ;; 3) xmode="stream-up" ;; 4) xmode="stream-one" ;; *) xmode="auto" ;;
             esac
             render_submenu yellow "CREAR INBOUND · PADDING XHTTP" \
                 "1) Por defecto" "2) Sin padding" "3) Personalizado"
@@ -4745,7 +4802,8 @@ create_inbound() {
             read -rp "ServiceName gRPC [grpc]: " host; host="${host:-grpc}"
         elif [[ "$network" != "tcp" && "$network" != "mkcp" ]]; then
             read -rp "Host (ej. www.msftconnecttest.com): " host
-            read -rp "Ruta (path) [/]: " path; path="${path:-/}"
+            [[ "$network" == "xhttp" && "$protocol" == "vless" ]] && path="/xhttp"
+            read -rp "Ruta (path) [$path]: " _p; path="${_p:-$path}"
         fi
     fi
     render_card cyan "RESUMEN DEL INBOUND" \
@@ -4758,10 +4816,20 @@ create_inbound() {
     if [[ "$security" == "reality" ]]; then
         read -rp "Destino Reality [www.microsoft.com:443]: " dest; dest="${dest:-www.microsoft.com:443}"
     fi
+    local vdec="" venc=""
+    if [[ "$protocol" == "vless" && "$security" == "none" ]]; then
+        local pair; pair="$(vlessenc_pair)"
+        if [[ -n "$pair" ]]; then
+            IFS=$'\t' read -r vdec venc <<< "$pair"
+            ok "VLESS sin TLS: par ML-KEM generado automáticamente."
+        else
+            warn "Tu Xray no soporta vlessenc: el VLESS sin TLS puede no conectar en apps nuevas. Actualiza el núcleo (Servicio > 3)."
+        fi
+    fi
     local result
-    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" "$xmode" "$xpadding" <<'PY'
+    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" "$xmode" "$xpadding" "$vdec" "$venc" <<'PY'
 import json, sys, base64, os, subprocess
-f, tag, protocol, network, port, host, path, security, dest, xmode, xpadding = sys.argv[1:12]
+f, tag, protocol, network, port, host, path, security, dest, xmode, xpadding, vdec, venc = sys.argv[1:14]
 data = json.load(open(f))
 if any(ib["port"] == int(port) for ib in data["inbounds"]):
     print("PUERTO_OCUPADO"); sys.exit(0)
@@ -4770,6 +4838,8 @@ if any(ib["tag"] == tag for ib in data["inbounds"]):
 ib = {"tag": tag, "protocol": protocol, "network": network,
       "port": int(port), "host": host, "path": path,
       "mode": xmode, "padding": xpadding, "clients": [], "security": security}
+if vdec:
+    ib["vlessDecryption"] = vdec; ib["vlessEncryption"] = venc
 if protocol == "shadowsocks":
     ib["method"] = "2022-blake3-aes-128-gcm"
     ib["serverPassword"] = base64.b64encode(os.urandom(16)).decode()
@@ -4803,6 +4873,15 @@ PY
     esac
     ok "Inbound creado: $tag ($protocol/$network :$port seguridad $security)"
     apply_config
+    render_card cyan "INBOUND · DATOS PARA EL GEN" \
+        "Servidor: $(server_address)" \
+        "Puerto: $port · Protocolo: $protocol · Transporte: $network" \
+        "Ruta: $path · TLS: $security" \
+        "Crea el usuario en Usuarios UUID y su enlace sale con el cifrado incluido."
+    if [[ -n "$venc" ]]; then
+        echo "CIFRADO VLESS (campo del Gen):"
+        echo "$venc"
+    fi
 }
 
 days_to_expiry() { python3 -c "import time,sys; d=int(sys.argv[1]); print(int(time.time())+d*86400 if d>0 else 0)" "$1"; }
@@ -4862,14 +4941,38 @@ for ib in data.get("inbounds", []):
             continue  # cuota de GB agotada
         if ib["protocol"] == "vmess":
             clients.append({"id": c["uuid"], "alterId": 0, "email": c["name"]})
+        elif ib["protocol"] == "trojan":
+            clients.append({"password": c["uuid"], "email": c["name"]})
         else:
             clients.append({"id": c["uuid"], "email": c["name"]})
     if ib["protocol"] == "vmess":
         settings = {"clients": clients}
+    elif ib["protocol"] == "vless":
+        # Sin TLS va el decryption ML-KEM guardado; con TLS/Reality, none.
+        settings = {"clients": clients,
+                    "decryption": ib.get("vlessDecryption") or "none"}
+    elif ib["protocol"] == "trojan":
+        settings = {"clients": clients}
+    elif ib["protocol"] == "shadowsocks":
+        settings = {"method": ib.get("method", "2022-blake3-aes-128-gcm"),
+                    "password": ib.get("serverPassword", ""), "clients": clients}
+    elif ib["protocol"] in ("socks", "http"):
+        settings = {"auth": "password", "accounts": [
+            {"user": c["name"], "pass": c["uuid"]} for c in ib.get("clients", [])],
+            "udp": True}
     else:
-        settings = {"clients": clients, "decryption": "none"}
+        settings = {"clients": clients}
     net = ib.get("network", "xhttp")
     stream = {"network": net, "security": "none"}
+    if ib.get("security") == "reality":
+        dest = ib.get("realityDest", "www.microsoft.com:443")
+        stream["security"] = "reality"
+        stream["realitySettings"] = {
+            "show": False, "dest": dest, "xver": 0,
+            "serverNames": [dest.rsplit(":", 1)[0]],
+            "privateKey": ib.get("realityPrivateKey", ""),
+            "shortIds": [ib.get("realityShortId", "")],
+        }
     if ib.get("security") == "tls":
         import os
         d = os.path.dirname(sys.argv[2])
@@ -5049,7 +5152,7 @@ if proto == "vmess":
 elif proto in ("vless", "trojan"):
     q = f"type={net}&host={host}&path={path}"
     if proto == "vless":
-        q = "encryption=none&" + q
+        q = "encryption=" + (ib.get("vlessEncryption") or "none") + "&" + q
     if sec == "reality":
         dest = ib.get("realityDest", "www.microsoft.com:443")
         q += (f"&security=reality&sni={dest.rsplit(':',1)[0]}&fp=chrome"
@@ -5257,10 +5360,12 @@ submenu_inbounds() {
         render_submenu yellow "INBOUNDS" \
             "1) Crear inbound" \
             "2) Listar inbounds" \
-            "3) Borrar inbound"
+            "3) Borrar inbound" \
+            "4) Crear inbounds predefinidos (VMess/VLESS/Trojan)"
         read -rp "Elige: " op
         case "$op" in
             1) create_inbound ;; 2) list_inbounds ;; 3) delete_inbound ;;
+            4) create_preset_inbounds ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
     done
