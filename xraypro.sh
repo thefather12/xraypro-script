@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.40"
+XRAYPRO_VERSION="5.41"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2776,7 +2776,7 @@ turbo_fetch() {
         fi
         tmp="$TP_SRC/.$f.tmp"
         if curl -Ls --max-time 60 -o "$tmp" "$REPO_RAW/turbopanel/$f?v=$(date +%s)" \
-           && [[ -s "$tmp" ]] && grep -q "TURBO" "$tmp"; then
+           && [[ -s "$tmp" ]] && grep -qiE "TURBO|tp_db|tp_checkuser|turbopanel" "$tmp"; then
             mv "$tmp" "$TP_SRC/$f"
         else
             rm -f "$tmp"

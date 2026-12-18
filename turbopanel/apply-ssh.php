@@ -1,5 +1,5 @@
 <?php
-// Aplica usuarios SSH del panel al sistema. Solo CLI, pensado para cron de root cada 5 min.
+// TURBO PANEL — Aplica usuarios SSH del panel al sistema. Solo CLI, pensado para cron de root cada 5 min.
 // El panel web (www-data) NO tiene sudo: esta separación evita los sudoers amplios de otros paneles.
 if (php_sapi_name() !== 'cli') { http_response_code(403); exit; }
 require __DIR__ . '/lib.php';
