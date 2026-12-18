@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.42"
+XRAYPRO_VERSION="5.43"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1766,7 +1766,7 @@ xpanel_set_port_file() {  # clave valor en /var/www/xpanelport
 xpanel_cambiar_puerto() {
     local actual nuevo
     actual="$(xpanel_url_port)"
-    read -rp "Puerto nuevo del panel [actual $actual]: " nuevo
+    read -rp "Puerto HTTP nuevo del panel [actual $actual] (HTTPS sigue en $(turbo_ssl_port)): " nuevo
     [[ "$nuevo" =~ ^[0-9]+$ ]] && (( nuevo >= 1 && nuevo <= 65535 )) || { err "Puerto no válido."; return; }
     if ss -ltn 2>/dev/null | grep -q ":$nuevo " && [[ "$nuevo" != "$actual" ]]; then
         err "El puerto $nuevo ya está ocupado."; return
@@ -2099,8 +2099,8 @@ xpanel_ssl_quitar() {
 xpanel_ssl_menu() {
     while true; do
         render_submenu cyan "SSL DEL PANEL XPANEL" \
-            "1) Activar HTTPS con Let's Encrypt (dominio)" \
-            "2) Activar HTTPS autofirmado (sin dominio)" \
+            "1) Activar HTTPS con Let's Encrypt (dominio; panel en 8443)" \
+            "2) Activar HTTPS autofirmado (sin dominio ni puerto 80)" \
             "3) Quitar SSL (volver a HTTP)" \
             "4) Ver estado y acceso"
         read -rp "Elige: " op
@@ -2743,25 +2743,60 @@ turbo_port() {
     if [[ -z "$p" && -f "$TP_CONF" ]]; then
         p="$(grep -m1 -oE 'listen[[:space:]]+(\[::\]:)?[0-9]+' "$TP_CONF" | grep -oE '[0-9]+$')"
     fi
-    echo "${p:-8081}"
+    echo "${p:-8989}"
+}
+
+# Puerto HTTPS del panel: por defecto 8443, nunca hace falta el 443.
+turbo_ssl_port() {
+    local p; p="$(turbo_state_get ssl_port)"
+    echo "${p:-8443}"
 }
 
 turbo_url() {
     local dominio; dominio="$(turbo_state_get domain)"
     if [[ "$(turbo_state_get ssl)" == "True" && -n "$dominio" ]]; then
-        echo "https://$dominio:$(turbo_port)/"
+        echo "https://$dominio:$(turbo_ssl_port)/"
     else
         echo "http://$(server_address):$(turbo_port)/"
     fi
 }
 
-turbo_codigo_local() {  # puerto -> codigo HTTP de /login (http o https)
-    local puerto="${1:-$(turbo_port)}" codigo
-    codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$puerto/login" 2>/dev/null)"
-    if [[ -z "$codigo" || "$codigo" == "000" ]]; then
-        codigo="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:$puerto/login" 2>/dev/null)"
+turbo_url_http() { echo "http://$(server_address):$(turbo_port)/"; }
+
+turbo_codigo_local() {  # [puerto] -> codigo HTTP de /login
+    local codigo
+    if [[ -n "${1:-}" ]]; then
+        codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$1/login" 2>/dev/null)"
+        if [[ -z "$codigo" || "$codigo" == "000" ]]; then
+            codigo="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:$1/login" 2>/dev/null)"
+        fi
+    else
+        codigo="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$(turbo_port)/login" 2>/dev/null)"
+        if [[ ( -z "$codigo" || "$codigo" == "000" ) && "$(turbo_state_get ssl)" == "True" ]]; then
+            codigo="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:$(turbo_ssl_port)/login" 2>/dev/null)"
+        fi
     fi
     echo "${codigo:-000}"
+}
+
+# Pide el puerto HTTPS (defecto 8443) y lo guarda. El panel NO usa 80/443:
+# HTTP va en su puerto (defecto 8989) y HTTPS en este (defecto 8443).
+turbo_pedir_puerto_ssl() {
+    local actual nuevo ocupante
+    actual="$(turbo_ssl_port)"
+    read -rp "Puerto HTTPS del panel [$actual]: " nuevo
+    nuevo="${nuevo:-$actual}"
+    [[ "$nuevo" =~ ^[0-9]+$ ]] && (( nuevo >= 1 && nuevo <= 65535 )) \
+        || { err "Puerto HTTPS no válido."; return 1; }
+    if [[ "$nuevo" == "443" ]]; then
+        warn "El 443 suele ocuparlo Xray; el panel no lo necesita (defecto 8443)."
+    fi
+    ocupante="$(xpanel_puerto_ocupante "$nuevo")"
+    if [[ -n "$ocupante" && "$ocupante" != nginx* ]]; then
+        err "El puerto $nuevo ya está ocupado por: $ocupante"; return 1
+    fi
+    turbo_state_set ssl_port "$nuevo"
+    ok "HTTPS de TURBO PANEL irá en el puerto $nuevo (sin ocupar el 443)."
 }
 
 # Baja los archivos del panel al cache local. Orden: carpeta turbopanel/
@@ -2791,9 +2826,12 @@ turbo_fetch() {
     [[ "$ok_todo" == "1" ]]
 }
 
-# Bloque nginx propio del panel: puerto [cert key]
+# Bloque nginx propio del panel: puerto_http [cert key puerto_https]
+# HTTP siempre en su puerto (defecto 8989); si hay SSL, HTTPS va en su
+# propio puerto (defecto 8443). El panel no necesita el 80 ni el 443.
 turbo_escribir_bloque() {
-    local puerto="$1" cert="${2:-}" key="${3:-}" sock include_php ssl_lineas=""
+    local puerto="$1" cert="${2:-}" key="${3:-}" ssl_puerto="${4:-$(turbo_ssl_port)}"
+    local sock include_php cuerpo
     sock="$(xpanel_php_sock)"
     if [[ -f /etc/nginx/snippets/fastcgi-php.conf ]]; then
         include_php='        include snippets/fastcgi-php.conf;'
@@ -2801,34 +2839,7 @@ turbo_escribir_bloque() {
         include_php='        include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;'
     fi
-    if [[ -n "$cert" && -n "$key" ]]; then
-        ssl_lineas="    ssl_certificate $cert;
-    ssl_certificate_key $key;"
-        cat > "$TP_CONF" <<EOF
-# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)
-server {
-    listen $puerto ssl;
-    listen [::]:$puerto ssl;
-    server_name _;
-    root $TP_DIR;
-    index index.php;
-$ssl_lineas
-    client_max_body_size 20m;
-    location / { try_files \$uri \$uri/ /index.php?\$query_string; }
-    location ~ \\.php\$ {
-$include_php
-        fastcgi_pass unix:$sock;
-    }
-    location ~ /(data|apply-ssh\\.php) { deny all; }
-}
-EOF
-    else
-        cat > "$TP_CONF" <<EOF
-# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)
-server {
-    listen $puerto;
-    listen [::]:$puerto;
-    server_name _;
+    cuerpo="    server_name _;
     root $TP_DIR;
     index index.php;
     client_max_body_size 20m;
@@ -2837,9 +2848,39 @@ server {
 $include_php
         fastcgi_pass unix:$sock;
     }
-    location ~ /(data|apply-ssh\\.php) { deny all; }
-}
-EOF
+    location ~ /(data|apply-ssh\\.php) { deny all; }"
+    {
+        echo "# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)"
+        echo "server {"
+        echo "    listen $puerto;"
+        echo "    listen [::]:$puerto;"
+        echo "$cuerpo"
+        echo "}"
+        if [[ -n "$cert" && -n "$key" && "$ssl_puerto" != "$puerto" ]]; then
+            echo "server {"
+            echo "    listen $ssl_puerto ssl;"
+            echo "    listen [::]:$ssl_puerto ssl;"
+            echo "    ssl_certificate $cert;"
+            echo "    ssl_certificate_key $key;"
+            echo "$cuerpo"
+            echo "}"
+        elif [[ -n "$cert" && -n "$key" ]]; then
+            # Mismo puerto para HTTP y HTTPS no se puede: queda solo HTTPS.
+            :
+        fi
+    } > "$TP_CONF"
+    if [[ -n "$cert" && -n "$key" && "$ssl_puerto" == "$puerto" ]]; then
+        # Reescribir como solo-HTTPS en ese puerto.
+        {
+            echo "# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)"
+            echo "server {"
+            echo "    listen $puerto ssl;"
+            echo "    listen [::]:$puerto ssl;"
+            echo "    ssl_certificate $cert;"
+            echo "    ssl_certificate_key $key;"
+            echo "$cuerpo"
+            echo "}"
+        } > "$TP_CONF"
     fi
 }
 
@@ -2854,7 +2895,7 @@ turbo_aplicar_bloque() {  # puerto
     mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
     if [[ -f "$TP_CONF" ]]; then bak="$TP_CONF.xraypro-bak"; cp "$TP_CONF" "$bak"; fi
     [[ -L "$TP_LINK" || -f "$TP_LINK" ]] && link_bak=1
-    turbo_escribir_bloque "$puerto" "$cert" "$key"
+    turbo_escribir_bloque "$puerto" "$cert" "$key" "$(turbo_ssl_port)"
     ln -sf "$TP_CONF" "$TP_LINK"
     if ! nginx -t >/dev/null 2>&1; then
         err "La config de nginx quedó mal; restauro la anterior:"
@@ -2956,7 +2997,7 @@ turbo_install() {
     if turbo_instalado; then
         info "TURBO PANEL ya está instalado: esto lo actualiza sin tocar su BD ni usuarios."
     fi
-    read -rp "Puerto del panel [$actual]: " puerto
+    read -rp "Puerto HTTP del panel [$actual] (sin usar el 80): " puerto
     puerto="${puerto:-$actual}"
     [[ "$puerto" =~ ^[0-9]+$ ]] && (( puerto >= 1 && puerto <= 65535 )) \
         || { err "Puerto no válido."; return; }
@@ -3021,6 +3062,7 @@ turbo_install() {
     chmod 644 /etc/cron.d/turbopanel
     turbo_checkuser_install
     ssh_fw_open "$puerto" tcp
+    [[ "$(turbo_state_get ssl)" == "True" ]] && ssh_fw_open "$(turbo_ssl_port)" tcp
     sleep 1
     local codigo; codigo="$(turbo_codigo_local "$puerto")"
     if [[ "$codigo" == "200" ]]; then
@@ -3045,12 +3087,13 @@ turbo_estado() {
     render_card cyan "TURBO PANEL (principal)" \
         "Panel: $(turbo_instalado && echo instalado || echo 'no instalado')" \
         "URL: $(turbo_url)" \
+        "HTTP: $(turbo_url_http)   HTTPS: puerto $(turbo_ssl_port) (sin 80/443)" \
         "Administrador: $admin" \
         "nginx: $(marca_estado "$(systemctl is-active nginx 2>/dev/null)")   PHP-FPM: $(marca_estado "$(systemctl is-active "${php_u:-php-fpm}" 2>/dev/null)")" \
         "CheckUser 89: $(marca_estado "$(systemctl is-active turbopanel-checkuser 2>/dev/null)")   Cron SSH: $([[ -f /etc/cron.d/turbopanel ]] && echo sí || echo no)" \
         "CheckUser responde: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" \
         "Prueba local /login: HTTP $(turbo_codigo_local)" \
-        "SSL: $([[ "$(turbo_state_get ssl)" == "True" ]] && echo "sí ($(turbo_state_get domain))" || echo 'no (HTTP)')" \
+        "SSL: $([[ "$(turbo_state_get ssl)" == "True" ]] && echo "sí ($(turbo_state_get domain):$(turbo_ssl_port))" || echo 'no (HTTP)')" \
         "Nota: XPanel y TX-UI quedan como alternos."
 }
 
@@ -3142,7 +3185,7 @@ turbo_cambiar_puerto() {
     turbo_instalado || { err "Primero instala TURBO PANEL (opción 1)."; return; }
     local actual nuevo
     actual="$(turbo_port)"
-    read -rp "Puerto nuevo del panel [actual $actual]: " nuevo
+    read -rp "Puerto HTTP nuevo del panel [actual $actual] (HTTPS sigue en $(turbo_ssl_port)): " nuevo
     [[ "$nuevo" =~ ^[0-9]+$ ]] && (( nuevo >= 1 && nuevo <= 65535 )) || { err "Puerto no válido."; return; }
     if [[ "$nuevo" != "$actual" && -n "$(xpanel_puerto_ocupante "$nuevo")" ]]; then
         err "El puerto $nuevo ya está ocupado por: $(xpanel_puerto_ocupante "$nuevo")"; return
@@ -3160,6 +3203,7 @@ turbo_ssl_aplicar() {  # cert key dominio
     turbo_state_set domain "$3"; turbo_state_set ssl "True"
     turbo_aplicar_bloque "$(turbo_port)" || return 1
     ssh_fw_open "$(turbo_port)" tcp
+    ssh_fw_open "$(turbo_ssl_port)" tcp
     sleep 1
     ok "SSL activo en TURBO PANEL: $(turbo_url) (prueba local HTTP $(turbo_codigo_local))"
 }
@@ -3221,6 +3265,11 @@ turbo_ssl_letsencrypt() {
     dominio="${dominio:-$dominio_def}"
     [[ "$dominio" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$dominio" == *.* ]] \
         || { err "Escribe un dominio válido, ej: panel.tudominio.com"; return; }
+    info "El panel quedará en HTTPS puerto $(turbo_ssl_port) (defecto 8443), sin ocupar el 443."
+    info "Ojo: Let's Encrypt valida por HTTP y necesita el puerto 80 libre solo un momento"
+    info "(pauso el ocupante con tu confirmación y lo restauro), o se valida por DNS."
+    info "El autofirmado (opción 2) no necesita el 80 en ningún momento."
+    turbo_pedir_puerto_ssl || return
     ssh_apt certbot
     command -v certbot >/dev/null 2>&1 \
         || { err "certbot no quedó instalado; no toco ningún servicio."; return; }
@@ -3358,6 +3407,7 @@ turbo_ssl_letsencrypt() {
     turbo_ssl_hooks "$nginx80" "${hooks_args[@]:-}"
     xpanel_ssl_restaurar; trap - INT TERM EXIT
     if turbo_aplicar_bloque "$(turbo_port)"; then
+        ssh_fw_open "$(turbo_ssl_port)" tcp
         sleep 1
         ok "SSL activo en TURBO PANEL: $(turbo_url) (prueba local HTTP $(turbo_codigo_local))"
     else
@@ -3375,6 +3425,8 @@ turbo_ssl_autofirmado() {
         -subj "/CN=$host" >/dev/null 2>&1; then
         err "No se pudo generar el certificado autofirmado."; return
     fi
+    info "Autofirmado: no necesita el 80 ni el 443; HTTPS va en su puerto."
+    turbo_pedir_puerto_ssl || return
     warn "Autofirmado: el navegador mostrará aviso de seguridad al entrar."
     turbo_ssl_aplicar "$dir/fullchain.pem" "$dir/privkey.pem" "$host"
 }
@@ -3391,8 +3443,8 @@ turbo_ssl_quitar() {
 turbo_ssl_menu() {
     while true; do
         render_submenu cyan "SSL DE TURBO PANEL" \
-            "1) Activar HTTPS con Let's Encrypt (dominio)" \
-            "2) Activar HTTPS autofirmado (sin dominio)" \
+            "1) Activar HTTPS con Let's Encrypt (dominio; panel en 8443)" \
+            "2) Activar HTTPS autofirmado (sin dominio ni puerto 80)" \
             "3) Quitar SSL (volver a HTTP)" \
             "4) Ver estado y acceso"
         read -rp "Elige: " op

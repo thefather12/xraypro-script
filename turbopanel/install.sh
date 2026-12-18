@@ -1,9 +1,9 @@
 #!/bin/bash
 # TURBO PANEL — instalador propio para XRAYPRO (Ubuntu/Debian, root)
-# Uso: bash install.sh [puerto]   (defecto 8081)
+# Uso: bash install.sh [puerto]   (defecto 8989)
 # No toca el bloque nginx por defecto, no mata Docker, no pide licencia, sin ionCube.
 set -e
-PORT="${1:-8081}"
+PORT="${1:-8989}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST=/var/www/turbopanel
 [ "$(id -u)" = 0 ] || { echo "Ejecuta como root"; exit 1; }
