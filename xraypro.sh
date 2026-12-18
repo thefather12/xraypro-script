@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.30"
+XRAYPRO_VERSION="5.31"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -1387,7 +1387,10 @@ EOF
     systemctl daemon-reload
     systemctl enable checkuser89 >/dev/null 2>&1 || true
     # El 89 lo puede ocupar xraypro-check (script) o TX-UI: no pelear.
-    if ss -ltn 2>/dev/null | grep -q ':89 '; then
+    if systemctl is-active --quiet checkuser89 2>/dev/null; then
+        systemctl restart checkuser89 2>/dev/null || true
+        ok "CheckUser V2Ray activo en el puerto 89: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+    elif ss -ltn 2>/dev/null | grep -q ':89 '; then
         warn "El puerto 89 ya está ocupado (script o TX-UI). CheckUser XPanel queda instalado pero sin arrancar."
         warn "Para usarlo: apaga el otro chequeo y luego: systemctl restart checkuser89"
     else
@@ -1419,24 +1422,384 @@ xpanel_install() {
     xpanel_estado
 }
 
+xpanel_env_val() {  # clave -> valor en el .env del panel
+    local f
+    for f in /var/www/html/app/.env /var/www/html/.env /var/www/xpanel/.env; do
+        [[ -f "$f" ]] && { grep -m1 "^$1=" "$f" | cut -d= -f2- | tr -d "\"'"; return; }
+    done
+}
+
+xpanel_port_file() {  # Xpanelport|DomainPanel|SSLPanel en /var/www/xpanelport
+    [[ -f /var/www/xpanelport ]] && grep -m1 "^$1 " /var/www/xpanelport | cut -d' ' -f2-
+}
+
+xpanel_nginx_conf() {
+    if [[ -f /etc/nginx/sites-available/default ]]; then echo /etc/nginx/sites-available/default
+    elif [[ -f /etc/nginx/sites-enabled/default ]]; then echo /etc/nginx/sites-enabled/default; fi
+}
+
+xpanel_nginx_port() {  # puerto del bloque server del panel (root cp)
+    local conf; conf="$(xpanel_nginx_conf)"; [[ -n "$conf" ]] || return
+    python3 - "$conf" <<'PYEOF'
+import re, sys
+txt = open(sys.argv[1]).read()
+for m in re.finditer(r'server\s*\{', txt):
+    i = m.end(); depth = 1; j = i
+    while j < len(txt) and depth:
+        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+    bloque = txt[i:j]
+    if '/var/www/html/cp' in bloque:
+        lm = re.search(r'listen\s+(?:\[::\]:)?(\d+)', bloque)
+        if lm: print(lm.group(1))
+        break
+PYEOF
+}
+
+xpanel_url_port() {
+    local p_env p_file p_nginx p
+    p_env="$(xpanel_env_val PORT_PANEL)"
+    p_file="$(xpanel_port_file Xpanelport)"
+    p_nginx="$(xpanel_nginx_port)"
+    for p in "$p_env" "$p_file" "$p_nginx"; do
+        [[ "$p" =~ ^[0-9]+$ ]] || continue
+        if ss -ltn 2>/dev/null | grep -q ":$p "; then echo "$p"; return; fi
+    done
+    for p in "$p_env" "$p_file" "$p_nginx"; do
+        [[ "$p" =~ ^[0-9]+$ ]] && { echo "$p"; return; }
+    done
+}
+
+xpanel_url() {
+    local puerto dominio host esquema="http"
+    puerto="$(xpanel_url_port)"
+    dominio="$(xpanel_port_file DomainPanel)"
+    if [[ -n "$dominio" ]]; then host="$dominio"; else host="$(server_address)"; fi
+    if [[ "$puerto" =~ ^[0-9]+$ ]] && curl -sk --max-time 2 -o /dev/null "https://127.0.0.1:$puerto/"; then
+        esquema="https"
+    elif [[ "$(xpanel_port_file SSLPanel)" == "True" ]]; then
+        esquema="https"
+    fi
+    if [[ "$puerto" =~ ^[0-9]+$ ]]; then echo "$esquema://$host:$puerto/login"
+    else echo "$esquema://$host/login"; fi
+}
+
+xpanel_admin() {  # usuario|contrasena del admin (la BD los guarda legibles)
+    local fila=""
+    if command -v mysql >/dev/null 2>&1; then
+        fila="$(mysql -N -B -e "USE XPanel_plus; SELECT username, password FROM admins WHERE permission='admin' LIMIT 1;" 2>/dev/null)"
+    fi
+    if [[ -n "$fila" ]]; then
+        local u p
+        u="$(echo "$fila" | cut -f1)"; p="$(echo "$fila" | cut -f2)"
+        [[ "$p" == \$2* ]] && p="(cambiada en el panel, no legible)"
+        echo "$u|$p"
+    else
+        echo "$(xpanel_env_val DB_USERNAME)|$(xpanel_env_val DB_PASSWORD)"
+    fi
+}
+
+xpanel_php_unit() {
+    systemctl list-unit-files 2>/dev/null | grep -oE '^php[0-9.]*-fpm\.service' | head -1 | sed 's/\.service//'
+}
+
+xpanel_db_unit() {
+    if systemctl list-unit-files 2>/dev/null | grep -q '^mariadb\.service'; then echo mariadb
+    elif systemctl list-unit-files 2>/dev/null | grep -q '^mysql\.service'; then echo mysql; fi
+}
+
 xpanel_estado() {
+    local admin usuario contra php_u db_u
+    admin="$(xpanel_admin)"; usuario="${admin%%|*}"; contra="${admin#*|}"
+    php_u="$(xpanel_php_unit)"; db_u="$(xpanel_db_unit)"
     render_card cyan "PANEL XPANEL (principal)" \
         "Panel: $([[ -d /var/www/html/app ]] && echo instalado || echo 'no instalado')" \
-        "CheckUser 89: $(systemctl is-active checkuser89 2>/dev/null)  $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" \
-        "Nota: XPanel es el panel principal; TX-UI queda como alterno y el modo script sigue disponible."
+        "URL: $(xpanel_url)" \
+        "Usuario: ${usuario:-—}" \
+        "Contraseña: ${contra:-—}" \
+        "nginx: $(marca_estado "$(systemctl is-active nginx 2>/dev/null)")   PHP-FPM: $(marca_estado "$(systemctl is-active "${php_u:-php-fpm}" 2>/dev/null)")" \
+        "MariaDB: $(marca_estado "$(systemctl is-active "${db_u:-mariadb}" 2>/dev/null)")   CheckUser 89: $(marca_estado "$(systemctl is-active checkuser89 2>/dev/null)")" \
+        "CheckUser responde: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" \
+        "SSL: $([[ "$(xpanel_port_file SSLPanel)" == "True" ]] && echo "sí ($(xpanel_port_file DomainPanel))" || echo 'no (HTTP)')" \
+        "Nota: TX-UI queda como alterno y el modo script sigue disponible."
+}
+
+xpanel_servicios() {  # start|stop|restart
+    local accion="$1" php_u db_u u
+    php_u="$(xpanel_php_unit)"; db_u="$(xpanel_db_unit)"
+    for u in nginx "${php_u:-php8.1-fpm}" "${db_u:-mariadb}"; do
+        systemctl "$accion" "$u" 2>/dev/null && ok "$u: $accion OK" || warn "$u: no se pudo $accion"
+    done
+}
+
+xpanel_servicios_menu() {
+    while true; do
+        render_submenu cyan "SERVICIOS DEL PANEL XPANEL" \
+            "1) Encender servicios (nginx, PHP, MariaDB)" \
+            "2) Apagar servicios" \
+            "3) Reiniciar servicios" \
+            "4) Ver estado y acceso"
+        read -rp "Elige: " op
+        case "$op" in
+            1) xpanel_servicios start ;;
+            2) xpanel_servicios stop ;;
+            3) xpanel_servicios restart ;;
+            4) xpanel_estado ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+# Edita el bloque server del panel en nginx: puerto|ssl cert key|nossl
+xpanel_nginx_edit() {
+    local conf; conf="$(xpanel_nginx_conf)"
+    [[ -n "$conf" ]] || { err "No encontré la config de nginx del panel."; return 1; }
+    cp "$conf" "$conf.xraypro-bak"
+    python3 - "$conf" "$@" <<'PYEOF'
+import re, sys
+conf, modo = sys.argv[1], sys.argv[2]
+txt = open(conf).read()
+salida = None
+for m in re.finditer(r'server\s*\{', txt):
+    i = m.end(); depth = 1; j = i
+    while j < len(txt) and depth:
+        depth += {'{': 1, '}': -1}.get(txt[j], 0); j += 1
+    bloque = txt[m.start():j]
+    if '/var/www/html/cp' not in bloque:
+        continue
+    nuevo = bloque
+    if modo == 'puerto':
+        nuevo = re.sub(r'(listen\s+(?:\[::\]:)?)\d+', r'\g<1>' + sys.argv[3], nuevo, count=1)
+    elif modo == 'ssl':
+        cert, key = sys.argv[3], sys.argv[4]
+        nuevo = re.sub(r'(listen\s+(?:\[::\]:)?\d+)(\s+ssl)?\s*;',
+                       r'\g<1> ssl;', nuevo, count=1)
+        nuevo = re.sub(r'\n\s*ssl_certificate(_key)?\s+[^;]+;', '', nuevo)
+        nuevo = nuevo.replace('root /var/www/html/cp;',
+            'root /var/www/html/cp;\n    ssl_certificate %s;\n    ssl_certificate_key %s;' % (cert, key), 1)
+    elif modo == 'nossl':
+        nuevo = re.sub(r'(listen\s+(?:\[::\]:)?\d+)\s+ssl\s*;', r'\g<1>;', nuevo, count=1)
+        nuevo = re.sub(r'\n\s*ssl_certificate(_key)?\s+[^;]+;', '', nuevo)
+    salida = txt[:m.start()] + nuevo + txt[j:]
+    break
+if salida is None:
+    sys.exit(1)
+open(conf, 'w').write(salida)
+PYEOF
+    if [[ $? -ne 0 ]] || ! nginx -t >/dev/null 2>&1; then
+        cp "$conf.xraypro-bak" "$conf"
+        err "La config de nginx quedó mal; restauré la anterior."
+        return 1
+    fi
+    systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null
+}
+
+xpanel_set_port_file() {  # clave valor en /var/www/xpanelport
+    touch /var/www/xpanelport
+    if grep -q "^$1 " /var/www/xpanelport; then
+        sed -i "s|^$1 .*|$1 $2|" /var/www/xpanelport
+    else
+        echo "$1 $2" >> /var/www/xpanelport
+    fi
+}
+
+xpanel_cambiar_puerto() {
+    local actual nuevo
+    actual="$(xpanel_url_port)"
+    read -rp "Puerto nuevo del panel [actual $actual]: " nuevo
+    [[ "$nuevo" =~ ^[0-9]+$ ]] && (( nuevo >= 1 && nuevo <= 65535 )) || { err "Puerto no válido."; return; }
+    if ss -ltn 2>/dev/null | grep -q ":$nuevo " && [[ "$nuevo" != "$actual" ]]; then
+        err "El puerto $nuevo ya está ocupado."; return
+    fi
+    xpanel_nginx_edit puerto "$nuevo" || return
+    xpanel_set_port_file Xpanelport "$nuevo"
+    [[ -f /var/www/html/app/.env ]] && sed -i "s|^PORT_PANEL=.*|PORT_PANEL=$nuevo|" /var/www/html/app/.env
+    ssh_fw_open "$nuevo" tcp
+    sleep 1
+    ok "Puerto del panel cambiado a $nuevo."
+    xpanel_estado
+}
+
+xpanel_ssl_aplicar() {  # cert key dominio
+    xpanel_nginx_edit ssl "$1" "$2" || return 1
+    xpanel_set_port_file DomainPanel "$3"
+    xpanel_set_port_file SSLPanel "True"
+    local puerto; puerto="$(xpanel_url_port)"
+    [[ -n "$puerto" ]] && ssh_fw_open "$puerto" tcp
+    sleep 1
+    ok "SSL activo en el panel: $(xpanel_url)"
+}
+
+xpanel_ssl_letsencrypt() {
+    local dominio_def dominio
+    dominio_def="$(xpanel_port_file DomainPanel)"
+    [[ -z "$dominio_def" ]] && dominio_def="$(py_get domain 2>/dev/null)"
+    read -rp "Dominio que apunta a esta VPS [$dominio_def]: " dominio
+    dominio="${dominio:-$dominio_def}"
+    [[ -n "$dominio" ]] || { err "Escribe el dominio."; return; }
+    ssh_apt certbot
+    info "Pidiendo el certificado (nginx se pausa unos segundos)..."
+    systemctl stop nginx 2>/dev/null || true
+    certbot certonly --standalone -d "$dominio" --agree-tos --register-unsafely-without-email -n --keep-until-expiring
+    local rc=$?
+    systemctl start nginx 2>/dev/null || true
+    if [[ $rc -ne 0 || ! -f "/etc/letsencrypt/live/$dominio/fullchain.pem" ]]; then
+        err "No se pudo obtener el certificado. Revisa que $dominio apunte a esta VPS y que el puerto 80 esté libre."
+        return
+    fi
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+    cat > /etc/letsencrypt/renewal-hooks/deploy/xraypro-xpanel.sh <<'HOOK'
+#!/bin/bash
+systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true
+HOOK
+    chmod +x /etc/letsencrypt/renewal-hooks/deploy/xraypro-xpanel.sh
+    xpanel_ssl_aplicar "/etc/letsencrypt/live/$dominio/fullchain.pem" "/etc/letsencrypt/live/$dominio/privkey.pem" "$dominio"
+}
+
+xpanel_ssl_autofirmado() {
+    local dir="/etc/xraypro/xpanel-ssl" host
+    host="$(xpanel_port_file DomainPanel)"; [[ -z "$host" ]] && host="$(server_address)"
+    mkdir -p "$dir"
+    if ! openssl req -x509 -nodes -days 1095 -newkey rsa:2048 \
+        -keyout "$dir/privkey.pem" -out "$dir/fullchain.pem" \
+        -subj "/CN=$host" >/dev/null 2>&1; then
+        err "No se pudo generar el certificado autofirmado."; return
+    fi
+    warn "Autofirmado: el navegador mostrará aviso de seguridad al entrar."
+    xpanel_ssl_aplicar "$dir/fullchain.pem" "$dir/privkey.pem" "$host"
+}
+
+xpanel_ssl_quitar() {
+    xpanel_nginx_edit nossl || return
+    xpanel_set_port_file SSLPanel "False"
+    ok "SSL quitado; el panel vuelve a HTTP: $(xpanel_url)"
+}
+
+xpanel_ssl_menu() {
+    while true; do
+        render_submenu cyan "SSL DEL PANEL XPANEL" \
+            "1) Activar HTTPS con Let's Encrypt (dominio)" \
+            "2) Activar HTTPS autofirmado (sin dominio)" \
+            "3) Quitar SSL (volver a HTTP)" \
+            "4) Ver estado y acceso"
+        read -rp "Elige: " op
+        case "$op" in
+            1) xpanel_ssl_letsencrypt ;;
+            2) xpanel_ssl_autofirmado ;;
+            3) xpanel_ssl_quitar ;;
+            4) xpanel_estado ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+xpanel_checkuser_on() {
+    if systemctl is-active --quiet checkuser89 2>/dev/null; then
+        ok "CheckUser 89 ya está encendido: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+        return
+    fi
+    if ss -ltn 2>/dev/null | grep -q ':89 '; then
+        local pid svc
+        pid="$(ss -ltnp 2>/dev/null | grep ':89 ' | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+        svc="$(grep -aoE '[A-Za-z0-9_.@-]+\.service' /proc/"$pid"/cgroup 2>/dev/null | head -1)"
+        warn "El puerto 89 lo ocupa $(ps -p "$pid" -o comm= 2>/dev/null)${svc:+ (servicio $svc)}: por eso CheckUser XPanel está apagado."
+        read -rp "¿Apago ese servicio y enciendo el CheckUser de XPanel? (s/N): " r
+        [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado; el 89 sigue con el otro chequeo."; return; }
+        [[ -n "$svc" ]] && systemctl stop "${svc%.service}" 2>/dev/null
+        sleep 1
+    fi
+    systemctl enable checkuser89 >/dev/null 2>&1 || true
+    systemctl restart checkuser89 2>/dev/null || true
+    ssh_fw_open 89 tcp
+    sleep 1
+    if systemctl is-active --quiet checkuser89; then
+        ok "CheckUser 89 encendido: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')"
+    else
+        err "No arrancó. Registro:"
+        journalctl -u checkuser89 -n 8 --no-pager 2>/dev/null | tail -8
+    fi
+}
+
+xpanel_checkuser_menu() {
+    while true; do
+        render_submenu cyan "CHECKUSER V2RAY 89 (XPANEL)" \
+            "Estado: $(marca_estado "$(systemctl is-active checkuser89 2>/dev/null)")" \
+            "1) Encender CheckUser 89" \
+            "2) Apagar CheckUser 89" \
+            "3) Reiniciar CheckUser 89" \
+            "4) Reparar / reinstalar CheckUser 89" \
+            "5) Probar respuesta"
+        read -rp "Elige: " op
+        case "$op" in
+            1) xpanel_checkuser_on ;;
+            2) systemctl stop checkuser89 2>/dev/null; ok "CheckUser 89 apagado." ;;
+            3) systemctl restart checkuser89 2>/dev/null; ok "CheckUser 89 reiniciado." ;;
+            4) xpanel_checkuser_install; xpanel_checkuser_on ;;
+            5) echo "Respuesta: $(curl -s --max-time 3 'http://127.0.0.1:89/?uuid=prueba')" ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+xpanel_logs_menu() {
+    while true; do
+        render_submenu cyan "LOGS DEL PANEL XPANEL" \
+            "1) nginx (errores)" \
+            "2) PHP-FPM" \
+            "3) MariaDB" \
+            "4) Panel Laravel" \
+            "5) CheckUser 89"
+        read -rp "Elige: " op
+        case "$op" in
+            1) tail -30 /var/log/nginx/error.log 2>/dev/null || warn "Sin log de nginx." ;;
+            2) journalctl -u "$(xpanel_php_unit)" -n 30 --no-pager 2>/dev/null | tail -30 ;;
+            3) journalctl -u "$(xpanel_db_unit)" -n 30 --no-pager 2>/dev/null | tail -30 ;;
+            4) tail -30 /var/www/html/app/storage/logs/laravel.log 2>/dev/null || warn "Sin log de Laravel." ;;
+            5) journalctl -u checkuser89 -n 30 --no-pager 2>/dev/null | tail -30 ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
+xpanel_desinstalar() {
+    warn "Esto quita el panel XPanel y su CheckUser 89."
+    warn "nginx, PHP y MariaDB quedan instalados; tus usuarios del script no se tocan."
+    read -rp "Escribe BORRAR para confirmar: " r
+    [[ "$r" == "BORRAR" ]] || { info "Cancelado."; return; }
+    local bk="/root/xpanel-respaldo-antes-borrar-$(date +%Y%m%d-%H%M%S).tar.gz"
+    tar -czf "$bk" /var/www/html/app/.env /var/www/xpanelport 2>/dev/null && ok "Respaldo de acceso: $bk"
+    systemctl stop checkuser89 2>/dev/null || true
+    systemctl disable checkuser89 >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/checkuser89.service
+    rm -rf /opt/xraypro-checkuser89 /var/www/html/app /var/www/html/cp /var/www/xpanelport
+    systemctl daemon-reload
+    ok "Panel XPanel desinstalado."
 }
 
 xpanel_menu() {
     while true; do
         render_submenu cyan "PANEL XPANEL (principal)" \
-            "1) Instalar XPanel + CheckUser 89" \
-            "2) Solo instalar/reparar CheckUser 89" \
-            "3) Ver estado" \
-            "4) Apagar CheckUser 89"
+            "1) Instalar / reinstalar XPanel + CheckUser 89" \
+            "2) Ver estado y acceso (URL y credenciales)" \
+            "3) Servicios del panel (encender/apagar/reiniciar)" \
+            "4) Cambiar puerto del panel" \
+            "5) SSL del panel (Let's Encrypt / autofirmado)" \
+            "6) CheckUser V2Ray 89" \
+            "7) Ver logs" \
+            "8) Desinstalar panel"
         read -rp "Elige: " op
         case "$op" in
-            1) xpanel_install ;; 2) xpanel_checkuser_install ;;
-            3) xpanel_estado ;; 4) systemctl stop checkuser89 2>/dev/null; ok "CheckUser 89 apagado." ;;
+            1) xpanel_install ;;
+            2) xpanel_estado ;;
+            3) xpanel_servicios_menu ;;
+            4) xpanel_cambiar_puerto ;;
+            5) xpanel_ssl_menu ;;
+            6) xpanel_checkuser_menu ;;
+            7) xpanel_logs_menu ;;
+            8) xpanel_desinstalar ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
