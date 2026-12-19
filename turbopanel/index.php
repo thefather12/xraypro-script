@@ -1,6 +1,68 @@
 <?php
 // TURBO PANEL v2 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
 require __DIR__ . '/lib.php';
+
+function tp_ib_field($label,$inner){ echo '<label class="ibfield"><span>'.tp_e($label).'</span>'.$inner.'</label>'; }
+function tp_ib_select($name,$opts,$cur){ $h='<select name="'.$name.'">'; foreach($opts as $k=>$v){ $h.='<option value="'.tp_e($k).'"'.((string)$cur===(string)$k?' selected':'').'>'.tp_e($v).'</option>'; } return $h.'</select>'; }
+function tp_ib_form($csrf,$ib=null){
+ $v=function($k,$d='')use($ib){ return $ib[$k]??$d; };
+ $edit=$ib!==null;
+ echo '<form class="ibform" method="post"><input type="hidden" name="csrf" value="'.tp_e($csrf).'"><input type="hidden" name="action" value="'.($edit?'ib_edit':'ib_create').'">';
+ if($edit) echo '<input type="hidden" name="id" value="'.(int)$ib['id'].'">';
+ echo '<section class="ibsec"><h3>Básico</h3>';
+ tp_ib_field('Nombre','<input name="tag" placeholder="nombre (ej. CLR-SV)" value="'.tp_e($v('tag')).'"'.($edit?'':' required').'>');
+ tp_ib_field('Protocolo',tp_ib_select('protocol',['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks'],$v('protocol','vless')));
+ tp_ib_field('Puerto','<input name="port" type="number" placeholder="puerto" value="'.tp_e($v('port')).'"'.($edit?'':' required').'>');
+ tp_ib_field('Transporte',tp_ib_select('network',['xhttp'=>'XHTTP','ws'=>'WS','tcp'=>'TCP','grpc'=>'gRPC','httpupgrade'=>'HTTPUpgrade'],$v('network','xhttp')));
+ tp_ib_field('Seguridad',tp_ib_select('security',['none'=>'Sin TLS','tls'=>'TLS (autofirmado)','reality'=>'Reality'],$v('security','none')));
+ echo '</section><section class="ibsec"><h3>Conexión</h3>';
+ tp_ib_field('Host / dominio','<input name="host" placeholder="host / dominio" value="'.tp_e($v('host')).'">');
+ tp_ib_field('Path','<input name="path" placeholder="path" value="'.tp_e($v('path','/')).'">');
+ tp_ib_field('Mode XHTTP',tp_ib_select('mode',array_combine(['packet-up','stream-up','stream-one','auto'],['packet-up','stream-up','stream-one','auto']),$v('mode','packet-up')));
+ tp_ib_field('Destino Reality','<input name="reality_dest" placeholder="destino Reality" value="'.tp_e($v('reality_dest','www.microsoft.com:443')).'">');
+ echo '</section><section class="ibsec"><h3>Avanzado</h3>';
+ tp_ib_field('Fingerprint',tp_ib_select('fingerprint',array_combine(['chrome','firefox','safari','ios','android','edge','randomized','none'],['chrome','firefox','safari','ios','android','edge','randomized','none']),$v('fingerprint','chrome')));
+ tp_ib_field('ALPN',tp_ib_select('alpn',[''=>'automático','h2'=>'h2','http/1.1'=>'http/1.1','h2,http/1.1'=>'h2 + http/1.1'],$v('alpn','')));
+ tp_ib_field('SNI','<input name="sni" placeholder="SNI (vacío = host/destino)" value="'.tp_e($v('sni')).'">');
+ tp_ib_field('serviceName gRPC','<input name="service_name" placeholder="serviceName gRPC" value="'.tp_e($v('service_name')).'">');
+ tp_ib_field('Flow',tp_ib_select('flow',[''=>'sin flow / automático','xtls-rprx-vision'=>'xtls-rprx-vision'],$v('flow','')));
+ tp_ib_field('allowInsecure',tp_ib_select('allow_insecure',['1'=>$edit?'sí':'sí (autofirmado)','0'=>'no'],(string)(int)$v('allow_insecure',1)));
+ tp_ib_field('Sniffing',tp_ib_select('sniffing',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('sniffing',0)));
+ tp_ib_field('TLS mín',tp_ib_select('tls_min',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_min','')));
+ tp_ib_field('TLS máx',tp_ib_select('tls_max',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_max','')));
+ echo '</section><button class="ibsubmit">'.($edit?'Guardar':'Crear inbound').'</button></form>';
+}
+function tp_user_form($csrf,$kind,$u=null){
+ $edit=$u!==null; $v=function($k,$d='')use($u){ return $u[$k]??$d; };
+ echo '<form class="ibform" method="post"><input type="hidden" name="csrf" value="'.tp_e($csrf).'">';
+ if($edit){ echo '<input type="hidden" name="action" value="edit"><input type="hidden" name="id" value="'.(int)$u['id'].'"><input type="hidden" name="kind" value="'.tp_e($kind).'">'; }
+ else echo '<input type="hidden" name="action" value="create"><input type="hidden" name="kind" value="'.tp_e($kind).'">';
+ echo '<section class="ibsec"><h3>Básico</h3>';
+ if(!$edit) tp_ib_field('Usuario','<input name="username" placeholder="usuario" required>');
+ if($kind==='ssh') tp_ib_field($edit?'Nueva contraseña':'Contraseña','<input name="password" placeholder="'.($edit?'nueva clave (opcional)':'contraseña').'">');
+ else {
+   tp_ib_field('Protocolo',tp_ib_select('protocol',['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC','hysteria2'=>'Hysteria2'],$v('protocol','vless')));
+   tp_ib_field('Puerto','<input name="port" type="number" placeholder="puerto" value="'.tp_e($v('port')).'">');
+   if(!$edit){ $opts=['0'=>'— sin inbound —']; foreach(tp_inbounds() as $ib) $opts[(string)$ib['id']]=$ib['tag'].' '.strtoupper($ib['protocol']).' :'.$ib['port'];
+     tp_ib_field('Inbound',tp_ib_select('inbound_id',$opts,'0')); }
+ }
+ if($edit) tp_ib_field('Estado',tp_ib_select('status',['active'=>'Activo','disabled'=>'Desactivado'],($u['status']==='active'?'active':'disabled')));
+ echo '</section><section class="ibsec"><h3>Contacto</h3>';
+ tp_ib_field('Correo','<input name="email" placeholder="correo" value="'.tp_e($v('email')).'">');
+ tp_ib_field('Teléfono','<input name="phone" placeholder="teléfono" value="'.tp_e($v('phone')).'">');
+ tp_ib_field('Descripción','<input name="description" placeholder="descripción" value="'.tp_e($v('description')).'">');
+ echo '</section><section class="ibsec"><h3>Límites y vencimiento</h3>';
+ tp_ib_field('Conexiones simultáneas','<input name="limit_conn" type="number" value="'.tp_e($v('limit_conn',1)).'"'.($edit?'':' min="1"').'>');
+ if(!$edit){
+   tp_ib_field('Días','<input name="days" type="number" value="30" min="0">');
+   echo '<label class="ibcheck"><input type="checkbox" name="start_on_connect" value="1"> vence desde la primera conexión</label>';
+ }
+ tp_ib_field('Fecha de vencimiento','<input name="end_date" type="date" value="'.tp_e($v('end_date')).'">');
+ tp_ib_field('GB (0 = sin límite)','<input name="gb" type="number" value="'.tp_e($v('gb_limit',0)).'"'.($edit?'':' min="0"').'>');
+ echo '</section><button class="ibsubmit">'.($edit?'Guardar':'Agregar').'</button></form>';
+}
+
+
 session_start();
 $db = tp_db();
 $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
@@ -274,6 +336,19 @@ table{width:100%;border-collapse:collapse;margin-top:12px}td,th{padding:8px;bord
 form.inline{display:inline}code{color:#ffd97a}.tabs a{display:inline-block;padding:8px 12px;border:1px solid #33415c;border-radius:999px;margin:3px;color:inherit;text-decoration:none}
 .tabs a.on{background:#f5c542;color:#111;font-weight:700}details{margin:10px 0}summary{cursor:pointer;color:#f5c542;font-weight:700}
 .bar{height:10px;background:#26334a;border-radius:99px;overflow:hidden}.bar i{display:block;height:100%;background:#f5c542}
+.ibform{max-width:560px;margin:8px auto}
+.ibsec{background:#101827;border:1px solid #2b3a55;border-radius:20px;padding:18px;margin:14px 0}
+body.light .ibsec{background:#fff}
+.ibsec h3{color:#f5c542;margin:0 0 6px;font-size:20px}
+.ibfield{display:block;margin:12px 0 0}
+.ibfield>span{display:block;color:#9fb0c7;font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;margin:0 0 6px}
+.ibfield input,.ibfield select{width:100%;margin:0;padding:13px 14px;border-radius:13px;font-size:16px;background:#161f31}
+body.light .ibfield input,body.light .ibfield select{background:#fff}
+.ibcheck{display:flex;gap:10px;align-items:center;margin:14px 0 0;font-size:15px}.ibcheck input{width:20px;height:20px;margin:0}
+.ibsubmit{width:100%;padding:15px;border-radius:15px;font-size:17px;margin-top:4px}
+.syncpill{display:block;background:#123524;border:1px solid #1f6b45;color:#5eeaa0;border-radius:12px;padding:11px 14px;font-weight:700;margin:10px 0}
+td .ibform{width:min(520px,86vw)}
+.ibwrap{overflow-x:auto}
 @media(max-width:760px){.layout{display:block}.side{width:auto;height:auto;position:static}.side a{display:inline-block}}
 </style></head><body>
 <?php if (!$hasAdmin || empty($_SESSION['admin'])): ?>
@@ -335,20 +410,7 @@ $host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
 <select name="sort"><?php foreach (['all'=>'Todos','activo'=>'Activos','desactivado'=>'Desactivados','vencido'=>'Vencidos','tráfico agotado'=>'Tráfico agotado'] as $k=>$v): ?>
 <option value="<?=$k?>" <?=$sort===$k?'selected':''?>><?=$v?></option><?php endforeach; ?></select><button>Buscar</button></form>
 
-<details open><summary>➕ Nuevo usuario <?=$kind==='uuid'?'sing-box / V2Ray':'SSH'?></summary>
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="create"><input type="hidden" name="kind" value="<?=$kind?>">
-<input name="username" placeholder="usuario" required>
-<?php if ($kind==='ssh'): ?><input name="password" placeholder="contraseña"><?php else: ?>
-<select name="protocol"><?php foreach (['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC','hysteria2'=>'Hysteria2'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
-<input name="port" type="number" placeholder="puerto">
-<select name="inbound_id"><option value="0">— sin inbound —</option><?php foreach (tp_inbounds() as $ib): ?><option value="<?=$ib['id']?>"><?=tp_e($ib['tag'])?> <?=strtoupper(tp_e($ib['protocol']))?> :<?=$ib['port']?></option><?php endforeach; ?></select><?php endif; ?>
-<input name="email" placeholder="correo"><input name="phone" placeholder="teléfono">
-<input name="limit_conn" type="number" value="1" min="1" title="conexiones simultáneas">
-<input name="days" type="number" value="30" min="0" title="días">
-<label><input type="checkbox" name="start_on_connect" value="1"> vence desde la primera conexión</label>
-<input name="end_date" type="date" title="fecha de vencimiento">
-<input name="gb" type="number" value="0" min="0" title="GB, 0=sin límite">
-<input name="description" placeholder="descripción"><button>Agregar</button></form></details>
+<details open><summary>➕ Nuevo usuario <?=$kind==='uuid'?'sing-box / V2Ray':'SSH'?></summary><?php tp_user_form($csrf,$kind); ?></details>
 
 <details><summary>👥 Crear en lote</summary>
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="bulk"><input type="hidden" name="kind" value="<?=$kind?>">
@@ -380,75 +442,24 @@ $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
 <td><?=tp_e(substr((string)$u['created_at'],0,10))?></td><td><?=tp_e($u['end_date']?:'sin vencimiento')?></td>
 <td class="<?=$state==='activo'?'on':'off'?>"><?=$state?></td>
 <td>
-<details><summary>Editar / Renovar</summary>
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="edit"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>">
-<input name="password" placeholder="nueva clave (opcional)"><input name="email" value="<?=tp_e($u['email'])?>" placeholder="correo">
-<input name="phone" value="<?=tp_e($u['phone'])?>" placeholder="teléfono"><input name="description" value="<?=tp_e($u['description'])?>" placeholder="descripción">
-<input name="limit_conn" type="number" value="<?=$u['limit_conn']?>"><input name="gb" type="number" value="<?=$u['gb_limit']?>">
-<input name="end_date" type="date" value="<?=tp_e($u['end_date'])?>">
-<?php if ($kind==='uuid'): ?><select name="protocol"><?php foreach (['vless','vmess','trojan','shadowsocks','tuic','hysteria2'] as $p): ?><option <?=$u['protocol']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
-<input name="port" type="number" value="<?=$u['port']?>"><?php endif; ?>
-<select name="status"><option value="active" <?=$u['status']==='active'?'selected':''?>>Activo</option><option value="disabled" <?=$u['status']!=='active'?'selected':''?>>Desactivado</option></select>
-<button>Guardar</button></form>
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="renew"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>">
-<input name="days" type="number" value="30" style="width:70px">
-<label><input type="checkbox" name="from_today" value="1"> desde hoy</label>
-<label><input type="checkbox" name="reset_traffic" value="1"> reiniciar tráfico</label>
-<button>Renovar</button></form></details>
+<details><summary>Editar / Renovar</summary><?php tp_user_form($csrf,$kind,$u); ?><form class="ibform" method="post"><section class="ibsec"><h3>Renovar</h3><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="renew"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><?php tp_ib_field('Días','<input name="days" type="number" value="30">'); ?><label class="ibcheck"><input type="checkbox" name="from_today" value="1"> desde hoy</label><label class="ibcheck"><input type="checkbox" name="reset_traffic" value="1"> reiniciar tráfico</label></section><button class="ibsubmit">Renovar</button></form></details>
 <form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost"><?=$u['status']==='active'?'Desactivar':'Activar'?></button></form>
 <form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reset_traffic"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost">Reiniciar tráfico</button></form>
 <?php if ($kind==='uuid'): ?><form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="newuuid"><input type="hidden" name="id" value="<?=$u['id']?>"><button class="ghost">Nuevo UUID</button></form><?php endif; ?>
 <form class="inline" method="post" onsubmit="return confirm('¿Borrar usuario?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button>Borrar</button></form>
 </td></tr><?php endforeach; ?></table></div></form>
 
+
+
 <?php elseif ($page === 'inbounds'): $ibs = tp_inbounds(); $addr = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor'); $addr = explode(':', $addr)[0]; ?>
-<div class="card"><p>Estado de sincronización con Xray: <b><?=tp_e(tp_setting('xray_sync','pendiente: el cron de root aplica en ≤1 min'))?></b></p>
-<details open><summary>➕ Nuevo inbound</summary>
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_create">
-<input name="tag" placeholder="nombre (ej. CLR-SV)" required>
-<select name="protocol"><?php foreach (['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
-<input name="port" type="number" placeholder="puerto" required>
-<select name="network"><?php foreach (['xhttp'=>'XHTTP','ws'=>'WS','tcp'=>'TCP','grpc'=>'gRPC','httpupgrade'=>'HTTPUpgrade'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
-<select name="security"><option value="none">Sin TLS</option><option value="tls">TLS (autofirmado)</option><option value="reality">Reality</option></select>
-<input name="host" placeholder="host / dominio">
-<input name="path" placeholder="path" value="/">
-<select name="mode"><option>packet-up</option><option>stream-up</option><option>stream-one</option><option>auto</option></select>
-<input name="reality_dest" placeholder="destino Reality" value="www.microsoft.com:443">
-<label>Fingerprint <select name="fingerprint"><?php foreach (['chrome','firefox','safari','ios','android','edge','randomized','none'] as $f): ?><option><?=$f?></option><?php endforeach; ?></select></label>
-<label>ALPN <select name="alpn"><option value="">automático</option><option>h2</option><option>http/1.1</option><option value="h2,http/1.1">h2 + http/1.1</option></select></label>
-<input name="sni" placeholder="SNI (vacío = host/destino)">
-<input name="service_name" placeholder="serviceName gRPC">
-<label>Flow <select name="flow"><option value="">sin flow / automático</option><option>xtls-rprx-vision</option></select></label>
-<label>allowInsecure <select name="allow_insecure"><option value="1">sí (autofirmado)</option><option value="0">no</option></select></label>
-<label>Sniffing <select name="sniffing"><option value="0">apagado</option><option value="1">encendido</option></select></label>
-<label>TLS mín <select name="tls_min"><option value="">automático</option><option>1.2</option><option>1.3</option></select></label>
-<label>TLS máx <select name="tls_max"><option value="">automático</option><option>1.2</option><option>1.3</option></select></label>
-<button>Crear inbound</button></form></details>
+<div class="card"><p class="syncpill">✓ Sincronización con Xray: <b><?=tp_e(tp_setting('xray_sync','pendiente: el cron de root aplica en ≤1 min'))?></b></p>
+<details open><summary>➕ Nuevo inbound</summary><?php tp_ib_form($csrf); ?></details>
 <table><tr><th>Nombre</th><th>Protocolo</th><th>Puerto</th><th>Red / Seguridad</th><th>Host / Path</th><th>Usuarios</th><th>Estado</th><th>Acciones</th></tr>
 <?php foreach ($ibs as $ib): $n = $db->prepare("SELECT COUNT(*) c FROM users WHERE inbound_id=?"); $n->execute([$ib['id']]); ?>
 <tr><td><b><?=tp_e($ib['tag'])?></b></td><td><?=strtoupper(tp_e($ib['protocol']))?></td><td><?=$ib['port']?></td>
 <td><?=tp_e($ib['network'])?> / <?=tp_e($ib['security'])?><br><small>fp <?=tp_e($ib['fingerprint']??'chrome')?> · alpn <?=tp_e(($ib['alpn']??'')?:'auto')?></small></td><td><?=tp_e($ib['host'])?><?=tp_e($ib['path'])?></td>
 <td><?=$n->fetch()['c']?></td><td class="<?=$ib['status']==='active'?'on':'off'?>"><?=$ib['status']==='active'?'activo':'desactivado'?></td>
-<td><details><summary>Editar</summary>
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_edit"><input type="hidden" name="id" value="<?=$ib['id']?>">
-<input name="tag" value="<?=tp_e($ib['tag'])?>">
-<select name="protocol"><?php foreach (['vless','vmess','trojan','shadowsocks'] as $p): ?><option <?=$ib['protocol']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
-<input name="port" type="number" value="<?=$ib['port']?>">
-<select name="network"><?php foreach (['xhttp','ws','tcp','grpc','httpupgrade'] as $p): ?><option <?=$ib['network']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
-<select name="security"><?php foreach (['none','tls','reality'] as $p): ?><option <?=$ib['security']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
-<input name="host" value="<?=tp_e($ib['host'])?>"><input name="path" value="<?=tp_e($ib['path'])?>">
-<select name="mode"><?php foreach (['packet-up','stream-up','stream-one','auto'] as $p): ?><option <?=$ib['mode']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
-<input name="reality_dest" value="<?=tp_e($ib['reality_dest'])?>">
-<label>Fingerprint <select name="fingerprint"><?php foreach (['chrome','firefox','safari','ios','android','edge','randomized','none'] as $f): ?><option <?=($ib['fingerprint']??'chrome')===$f?'selected':''?>><?=$f?></option><?php endforeach; ?></select></label>
-<label>ALPN <select name="alpn"><option value="" <?=($ib['alpn']??'')===''?'selected':''?>>automático</option><?php foreach (['h2','http/1.1','h2,http/1.1'] as $a): ?><option value="<?=$a?>" <?=($ib['alpn']??'')===$a?'selected':''?>><?=$a?></option><?php endforeach; ?></select></label>
-<input name="sni" placeholder="SNI" value="<?=tp_e($ib['sni']??'')?>">
-<input name="service_name" placeholder="serviceName gRPC" value="<?=tp_e($ib['service_name']??'')?>">
-<label>Flow <select name="flow"><option value="" <?=($ib['flow']??'')===''?'selected':''?>>sin flow / automático</option><option <?=($ib['flow']??'')==='xtls-rprx-vision'?'selected':''?>>xtls-rprx-vision</option></select></label>
-<label>allowInsecure <select name="allow_insecure"><option value="1" <?=(int)($ib['allow_insecure']??1)===1?'selected':''?>>sí</option><option value="0" <?=(int)($ib['allow_insecure']??1)===0?'selected':''?>>no</option></select></label>
-<label>Sniffing <select name="sniffing"><option value="0" <?=(int)($ib['sniffing']??0)===0?'selected':''?>>apagado</option><option value="1" <?=(int)($ib['sniffing']??0)===1?'selected':''?>>encendido</option></select></label>
-<label>TLS mín <select name="tls_min"><option value="" <?=($ib['tls_min']??'')===''?'selected':''?>>automático</option><?php foreach (['1.2','1.3'] as $a): ?><option <?=($ib['tls_min']??'')===$a?'selected':''?>><?=$a?></option><?php endforeach; ?></select></label>
-<label>TLS máx <select name="tls_max"><option value="" <?=($ib['tls_max']??'')===''?'selected':''?>>automático</option><?php foreach (['1.2','1.3'] as $a): ?><option <?=($ib['tls_max']??'')===$a?'selected':''?>><?=$a?></option><?php endforeach; ?></select></label>
-<button>Guardar</button></form></details>
+<td><details><summary>Editar</summary><?php tp_ib_form($csrf,$ib); ?></details>
 <form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_toggle"><input type="hidden" name="id" value="<?=$ib['id']?>"><button class="ghost"><?=$ib['status']==='active'?'Desactivar':'Activar'?></button></form>
 <form class="inline" method="post" onsubmit="return confirm('¿Borrar inbound? Sus usuarios quedan sin inbound.')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_delete"><input type="hidden" name="id" value="<?=$ib['id']?>"><button>Borrar</button></form>
 </td></tr><?php endforeach; ?></table>
