@@ -146,6 +146,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                         $db->prepare("INSERT INTO inbounds(tag,protocol,port,network,security,host,path,mode,reality_dest) VALUES(?,?,?,?,?,?,?,?,?)")->execute($vals);
                     else { $vals[] = $id;
                         $db->prepare("UPDATE inbounds SET tag=?,protocol=?,port=?,network=?,security=?,host=?,path=?,mode=?,reality_dest=? WHERE id=?")->execute($vals); }
+                    // VLESS sin TLS: generar ya el cifrado corto para que el enlace salga completo
+                    $q = $db->prepare("SELECT * FROM inbounds WHERE tag=?"); $q->execute([$tag]);
+                    if ($row = $q->fetch()) tp_ensure_vlessenc($row);
                     tp_sync_queue(); flash('Inbound guardado. Se aplica a Xray en ≤1 min.');
                 } catch (Throwable $e) { flash('No se guardó: nombre repetido o puerto en uso.'); }
                 back('inbounds');

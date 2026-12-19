@@ -39,6 +39,8 @@ tp_sync_traffic($db, $XRAY_BIN);
 $inbounds = $db->query("SELECT * FROM inbounds ORDER BY id")->fetchAll();
 $panelIbs = [];
 foreach ($inbounds as $ib) {
+    // VLESS sin TLS: par X25519 corto si falta (sin él conecta pero no da internet)
+    $ib = tp_ensure_vlessenc($ib);
     // Reality: generar llaves si faltan y guardarlas (la pública va en el enlace)
     if ($ib['security'] === 'reality' && empty($ib['reality_private'])) {
         $out = (string)@shell_exec(escapeshellarg($XRAY_BIN) . ' x25519 2>/dev/null');
@@ -84,6 +86,8 @@ foreach ($inbounds as $ib) {
         'realityPrivateKey' => $ib['reality_private'] ?? '',
         'realityPublicKey' => $ib['reality_public'] ?? '',
         'realityShortId' => $ib['reality_short'] ?? '',
+        'vlessDecryption' => $ib['vless_decryption'] ?? '',
+        'vlessEncryption' => $ib['vless_encryption'] ?? '',
         'source' => 'turbopanel', 'clients' => $clients,
     ];
 }
@@ -119,7 +123,10 @@ function tp_gen_config(array $data, string $certDir): array {
             elseif ($proto === 'socks' || $proto === 'http') $clients[] = ['user' => $c['name'], 'pass' => $cred];
         }
         if ($proto === 'vmess' || $proto === 'trojan') $settings = ['clients' => $clients];
-        elseif ($proto === 'vless') $settings = ['clients' => $clients, 'decryption' => $ib['decryption'] ?? 'none'];
+        elseif ($proto === 'vless') $settings = ['clients' => $clients,
+            // Sin TLS va el decryption guardado (X25519 corto); con TLS/Reality, none.
+            'decryption' => (($ib['security'] ?? 'none') === 'none' && !empty($ib['vlessDecryption']))
+                ? $ib['vlessDecryption'] : 'none'];
         elseif ($proto === 'shadowsocks') $settings = ['method' => $ib['method'] ?? '2022-blake3-aes-128-gcm',
             'password' => $ib['serverPassword'] ?? '', 'network' => 'tcp,udp', 'clients' => $clients];
         elseif ($proto === 'socks') $settings = ['auth' => 'password', 'accounts' => $clients, 'udp' => true];
