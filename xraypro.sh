@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.50"
+XRAYPRO_VERSION="5.51"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -469,7 +469,7 @@ SSH_UNITS = {"openssh": "ssh", "dropbear": "dropbear", "stunnel": "xraypro-stunn
              "sslh": "sslh", "ws": "xraypro-ws", "wss": "xraypro-stunnel", "udpgw": "xraypro-udpgw",
              "slowdns": "xraypro-slowdns", "bhttp": "xraypro-bhttp",
              "squid": "squid", "openvpn": "openvpn-server@xraypro",
-             "udpcustom": "xraypro-udpcustom", "hysteria": "xraypro-hysteria",
+             "udpcustom": "xraypro-udpcustom", "hysteria": "xraypro-hysteria", "tuic": "xraypro-tuic",
              "hcr": "xraypro-hcr",
              "py_simple": "xraypro-py_simple", "py_secured": "xraypro-py_secured",
              "py_direct": "xraypro-py_direct", "py_openvpn": "xraypro-py_openvpn",
@@ -2736,7 +2736,7 @@ TP_CONF="/etc/nginx/sites-available/turbopanel"
 TP_LINK="/etc/nginx/sites-enabled/turbopanel"
 TP_STATE="$BASE_DIR/turbopanel.env"
 TP_SRC="$BASE_DIR/turbopanel-src"
-TP_FILES="index.php lib.php checkuser.php apply-ssh.php apply-xray.php install.sh"
+TP_FILES="index.php lib.php checkuser.php apply-ssh.php apply-xray.php apply-singbox.php install.sh"
 
 turbo_instalado() { [[ -f "$TP_DIR/index.php" && -f "$TP_DIR/lib.php" ]]; }
 
@@ -2859,7 +2859,7 @@ turbo_escribir_bloque() {
 $include_php
         fastcgi_pass unix:$sock;
     }
-    location ~ /(data|apply-ssh\\.php) { deny all; }"
+    location ~ /(data|apply-ssh\\.php|apply-xray\\.php|apply-singbox\\.php) { deny all; }"
     {
         echo "# Bloque de TURBO PANEL (creado por XRAYPRO; no tocar el default)"
         echo "server {"
@@ -3045,7 +3045,7 @@ turbo_install() {
         cp "$TP_DIR/data/turbopanel.sqlite" "$bk" && ok "Respaldo de la BD: $bk"
     fi
     mkdir -p "$TP_DIR/data"
-    for f in index.php lib.php checkuser.php apply-ssh.php apply-xray.php; do
+    for f in index.php lib.php checkuser.php apply-ssh.php apply-xray.php apply-singbox.php; do
         cp "$TP_SRC/$f" "$TP_DIR/$f" || { err "No pude copiar $f a $TP_DIR."; return; }
     done
     # Permisos correctos desde la instalación (la causa del 500 en XPanel):
@@ -3070,7 +3070,8 @@ turbo_install() {
     # Cron SSH: el panel web no tiene sudo; root aplica usuarios cada 5 min.
     local phpbin; phpbin="$(command -v php || echo /usr/bin/php)"
     { echo "*/5 * * * * root $phpbin $TP_DIR/apply-ssh.php >/dev/null 2>&1"
-      echo "* * * * * root $phpbin $TP_DIR/apply-xray.php >/dev/null 2>&1"; } > /etc/cron.d/turbopanel
+      echo "* * * * * root $phpbin $TP_DIR/apply-xray.php >/dev/null 2>&1"
+      echo "* * * * * root $phpbin $TP_DIR/apply-singbox.php >/dev/null 2>&1"; } > /etc/cron.d/turbopanel
     chmod 644 /etc/cron.d/turbopanel
     turbo_checkuser_install
     ssh_fw_open "$puerto" tcp
@@ -4944,6 +4945,7 @@ for nombre, defecto in [("openssh", {"port": 22, "enabled": True}),
                         ("openvpn", {"port": 1194, "enabled": False}),
                         ("udpcustom", {"port": 36712, "enabled": False}),
                         ("hysteria", {"port": 36713, "enabled": False}),
+                        ("tuic", {"port": 443, "enabled": False}),
                         ("py_simple", {"port": 8081, "enabled": False}),
                         ("py_secured", {"port": 8082, "enabled": False}),
                         ("py_direct", {"port": 80, "enabled": False}),
@@ -5538,7 +5540,7 @@ EOF
 
 ssh_status() {
     echo "Servicios SSH / túneles:"
-    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr; do
+    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr tuic; do
         local port; port="$(ssh_svc_get "$svc" port)"
         local en; en="$(ssh_svc_get "$svc" enabled)"
         local estado="apagado"
@@ -5552,6 +5554,9 @@ ssh_status() {
             slowdns) systemctl is-active --quiet xraypro-slowdns 2>/dev/null && estado="activo" ;;
             bhttp) systemctl is-active --quiet xraypro-bhttp 2>/dev/null && estado="activo" ;;
             hcr) systemctl is-active --quiet xraypro-hcr 2>/dev/null && estado="activo" ;;
+            tuic) systemctl is-active --quiet xraypro-tuic 2>/dev/null && estado="activo" ;;
+            hysteria) systemctl is-active --quiet xraypro-hysteria 2>/dev/null && estado="activo" ;;
+            udpcustom) systemctl is-active --quiet xraypro-udpcustom 2>/dev/null && estado="activo" ;;
         esac
         echo "  $svc: puerto $port  ($estado)"
     done
@@ -5595,7 +5600,7 @@ proto_nombre() {
         squid) echo "Squid" ;; openvpn) echo "OpenVPN" ;;
         udpgw) echo "UDPGW" ;; slowdns) echo "SlowDNS" ;;
         bhttp) echo "BHTTP" ;; udpcustom) echo "UDP-Custom" ;;
-        hysteria) echo "UDP-Hysteria" ;; hcr) echo "HCR" ;;
+        hysteria) echo "UDP-Hysteria" ;; hcr) echo "HCR" ;; tuic) echo "TUIC" ;;
         py_simple) echo "Proxy Python SIMPLE" ;;
         py_secured) echo "Proxy Python SECURED" ;;
         py_direct) echo "Proxy Python DIRECT" ;;
@@ -5608,7 +5613,7 @@ proto_nombre() {
 
 proto_tipo_puerto() {  # clave -> tcp|udp
     case "$1" in
-        slowdns|openvpn|udpcustom|hysteria|udpgw) echo "udp" ;;
+        slowdns|openvpn|udpcustom|hysteria|udpgw|tuic) echo "udp" ;;
         *) echo "tcp" ;;
     esac
 }
@@ -5618,13 +5623,16 @@ proto_escuchando() {  # puerto tcp|udp -> línea de ss si escucha
     ss $flag 2>/dev/null | awk -v suf=":$1" '$4 ~ suf"$" {print; exit}'
 }
 
-proto_duenos() {  # clave puerto -> otras claves que lo tienen guardado
-    python3 - "$DATA_FILE" "$1" "$2" <<'PY'
+proto_duenos() {  # clave puerto [tcp|udp] -> dueños del mismo tipo (443 UDP no choca con 443 TCP)
+    python3 - "$DATA_FILE" "$1" "$2" "${3:-}" <<'PY'
 import json, sys
-f, clave, puerto = sys.argv[1], sys.argv[2], int(sys.argv[3])
+f, clave, puerto, tipo = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+UDP = {"slowdns", "openvpn", "udpcustom", "hysteria", "udpgw", "tuic"}
 svc = json.load(open(f)).get("ssh", {}).get("services", {})
 for nombre, s in svc.items():
     if nombre == clave:
+        continue
+    if tipo and ("udp" if nombre in UDP else "tcp") != tipo:
         continue
     puertos = s.get("ports", [s.get("port", 0)])
     if puerto in [int(x) for x in puertos if str(x).isdigit()]:
@@ -5653,7 +5661,7 @@ proto_puerto_libre_sugerido() {  # desde -> primer puerto sin dueño ni escucha
     for i in $(seq 1 200); do
         p=$((p + 1)); (( p > 65535 )) && p=1025
         [[ -n "$(proto_escuchando "$p" "$tipo")" ]] && continue
-        [[ -n "$(proto_duenos "" "$p")" ]] && continue
+        [[ -n "$(proto_duenos "" "$p" "$tipo")" ]] && continue
         echo "$p"; return
     done
     echo 0
@@ -5689,7 +5697,7 @@ proto_validar_puertos() {  # clave "8080,8880"
         fi
         [[ "$vistos" == *" $p "* ]] && continue
         vistos="$vistos$p "
-        for dueno in $(proto_duenos "$clave" "$p"); do
+        for dueno in $(proto_duenos "$clave" "$p" "$tipo"); do
             dueno_unit="$(ssh_proto_unit "$dueno")"
             # wss y stunnel comparten proceso: no chocan entre sí.
             [[ "$dueno_unit" == "$unit" ]] && continue
@@ -6317,7 +6325,7 @@ ssh_proto_unit() {
         slowdns) echo "xraypro-slowdns" ;; bhttp) echo "xraypro-bhttp" ;;
         wss) echo "xraypro-stunnel" ;; squid) echo "squid" ;;
         openvpn) echo "openvpn-server@xraypro" ;;
-        udpcustom) echo "xraypro-udpcustom" ;; hysteria) echo "xraypro-hysteria" ;;
+        udpcustom) echo "xraypro-udpcustom" ;; hysteria) echo "xraypro-hysteria" ;; tuic) echo "xraypro-tuic" ;;
         hcr) echo "xraypro-hcr" ;;
         py_*) echo "xraypro-$1" ;;
     esac
@@ -6330,7 +6338,7 @@ ssh_proto_setup() {
         ws) setup_ws ;; udpgw) setup_udpgw ;;
         slowdns) setup_slowdns ;; bhttp) setup_bhttp ;; wss) setup_wss ;;
         squid) setup_squid ;; openvpn) setup_openvpn ;;
-        udpcustom) setup_udpcustom ;; hysteria) setup_hysteria ;;
+        udpcustom) setup_udpcustom ;; hysteria) setup_hysteria ;; tuic) setup_tuic ;;
         hcr) setup_hcr ;;
         py_simple) pyproxy_setup py_simple simple ;;
         py_secured) pyproxy_setup py_secured secured ;;
@@ -6343,7 +6351,7 @@ ssh_proto_setup() {
 
 render_ssh_menu() {
     local estados=""
-    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr; do
+    for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr tuic; do
         estados="$estados $svc:$(systemctl is-active "$(ssh_proto_unit "$svc")" 2>/dev/null)"
     done
     python3 - "$DATA_FILE" "$estados" <<'PY'
@@ -6381,13 +6389,13 @@ nombres = [("openssh", "OpenSSH"), ("dropbear", "Dropbear"),
            ("squid", "Squid proxy"), ("openvpn", "OpenVPN"),
            ("udpgw", "UDPGW"), ("slowdns", "SlowDNS"), ("bhttp", "BHTTP"),
            ("udpcustom", "UDP-Custom"), ("hysteria", "UDP-Hysteria"),
-           ("hcr", "HCR")]
+           ("hcr", "HCR"), ("tuic", "TUIC (UDP)")]
 for i, (clave, nombre) in enumerate(nombres, 11):
     activo = estados.get(clave) == "active"
     marca = f"{GREEN}● activo{OFF}" if activo else f"{RED}○ apagado{OFF}"
     puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
     line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
-line(YELLOW, "25) Proxies Python (SIMPLE/DIRECT/GET...)")
+line(YELLOW, "26) Proxies Python (SIMPLE/DIRECT/GET...)")
 print(f"{YELLOW}│{OFF}  {GREY}Un protocolo apagado no reserva su puerto:{OFF}")
 print(f"{YELLOW}│{OFF}  {GREY}puedes usarlo en otro protocolo.{OFF}")
 
@@ -6407,6 +6415,9 @@ ssh_proto_estado() {  # clave nombre unit
         "Servicio: $unit" \
         "Activo desde: ${desde:-—}"
     systemctl status "$unit" --no-pager 2>/dev/null | head -8
+    if [[ "$clave" == "tuic" ]] || { [[ "$clave" == "hysteria" ]] && [[ "$(sb_hysteria_engine)" == "singbox" ]]; }; then
+        sb_user_list "$clave"
+    fi
     if [[ "$clave" == "slowdns" ]]; then
         local dom pub redir escucha
         dom="$(ssh_svc_get slowdns domain)"
@@ -6448,6 +6459,12 @@ if clave == "openvpn":
 if clave == "stunnel":
     print(f"{CYAN}│{OFF}  {WHITE}6) Agregar puerto SSL{OFF}")
     print(f"{CYAN}│{OFF}  {WHITE}7) SSL+PyDirect (443 -> Python/WS){OFF}")
+if clave in ("tuic", "hysteria"):
+    print(f"{CYAN}│{OFF}  {WHITE}6) Crear usuario{OFF}")
+    print(f"{CYAN}│{OFF}  {WHITE}7) Listar usuarios y enlaces{OFF}")
+    print(f"{CYAN}│{OFF}  {WHITE}8) Borrar usuario{OFF}")
+if clave == "hysteria":
+    print(f"{CYAN}│{OFF}  {WHITE}9) Migrar a sing-box (usuarios por contraseña){OFF}")
 print(f"{CYAN}╰" + "─" * 53 + f"{OFF}")
 print(f"  {WHITE}0) Volver{OFF}")
 PYEOF
@@ -6471,8 +6488,12 @@ PYEOF
                 ok "$nombre apagado. Su puerto queda libre para otro protocolo."
                 ;;
             5) ssh_proto_estado "$clave" "$nombre" "$unit" ;;
-            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && stunnel_add_port ;;
-            7) [[ "$clave" == "stunnel" ]] && stunnel_pydirect ;;
+            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && stunnel_add_port
+               [[ "$clave" == "tuic" || "$clave" == "hysteria" ]] && sb_user_create "$clave" ;;
+            7) [[ "$clave" == "stunnel" ]] && stunnel_pydirect
+               [[ "$clave" == "tuic" || "$clave" == "hysteria" ]] && sb_user_list "$clave" ;;
+            8) [[ "$clave" == "tuic" || "$clave" == "hysteria" ]] && sb_user_delete "$clave" ;;
+            9) [[ "$clave" == "hysteria" ]] && hysteria_migrar_singbox ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -6502,7 +6523,8 @@ ssh_menu() {
             22) ssh_proto_menu udpcustom "UDP-Custom" ;;
             23) ssh_proto_menu hysteria "UDP-Hysteria" ;;
             24) ssh_proto_menu hcr "HCR" ;;
-            25) pyproxy_menu ;;
+            25) ssh_proto_menu tuic "TUIC (UDP)" ;;
+            26) pyproxy_menu ;;
             0) break ;;
             *) err "Opción no válida." ;;
         esac
@@ -6832,7 +6854,311 @@ EOF
     ok "UDP-Custom en UDP $primero (implementación propia de XRAYPRO, con contraseña)."
 }
 
+# ---------- TUIC / Hysteria2 con sing-box ----------
+# Motor: sing-box oficial de SagerNet (binario compartido con TURBO PANEL).
+# TUIC: servicio xraypro-tuic, config $SINGBOX_DIR/tuic.json, usuarios
+# UUID+contraseña. Hysteria2 nuevo: xraypro-hysteria con sing-box y
+# contraseña por usuario; una instalación apernet anterior (/etc/hysteria)
+# se respeta tal cual hasta que Antonio elija migrarla (opción 9 del
+# submenú, conserva puerto y contraseña como primer usuario).
+# Los usuarios viven en users.json: ssh.services.<clave>.users[].
+SINGBOX_BIN="/usr/local/bin/sing-box"
+SINGBOX_DIR="$BASE_DIR/singbox"
+
+singbox_install() {
+    [[ -x "$SINGBOX_BIN" ]] && return 0
+    local arch tag ver tmp
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) err "Arquitectura no soportada por sing-box: $(uname -m)"; return 1 ;;
+    esac
+    tag="$(curl -sI --max-time 20 https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | tr -d '\r' | awk -F/ 'tolower($0) ~ /^location:/ {print $NF}')"
+    [[ -n "$tag" ]] || tag="v1.14.10"
+    ver="${tag#v}"; tmp="$(mktemp -d)"
+    echo "Descargando sing-box $tag oficial (SagerNet, linux-$arch)..."
+    if curl -L --fail --max-time 180 -o "$tmp/sb.tar.gz" \
+            "https://github.com/SagerNet/sing-box/releases/download/$tag/sing-box-$ver-linux-$arch.tar.gz" \
+        && tar --no-same-owner -xzf "$tmp/sb.tar.gz" -C "$tmp" \
+        && install -m 755 "$tmp/sing-box-$ver-linux-$arch/sing-box" "$SINGBOX_BIN"; then
+        rm -rf "$tmp"; ok "sing-box instalado: $("$SINGBOX_BIN" version 2>/dev/null | head -1)"; return 0
+    fi
+    rm -rf "$tmp"; err "No pude descargar sing-box. Revisa internet y reintenta."; return 1
+}
+
+singbox_cert() {  # clave -> certificado autofirmado en $SINGBOX_DIR/certs/
+    local clave="$1" host san
+    mkdir -p "$SINGBOX_DIR/certs"
+    [[ -f "$SINGBOX_DIR/certs/$clave.crt" && -f "$SINGBOX_DIR/certs/$clave.key" ]] && return 0
+    host="$(server_address)"
+    if [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then san="IP:$host"; else san="DNS:$host"; fi
+    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$host" \
+        -keyout "$SINGBOX_DIR/certs/$clave.key" -out "$SINGBOX_DIR/certs/$clave.crt" \
+        -addext "subjectAltName=$san" >/dev/null 2>&1 \
+        || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$host" \
+            -keyout "$SINGBOX_DIR/certs/$clave.key" -out "$SINGBOX_DIR/certs/$clave.crt" >/dev/null 2>&1
+    chmod 600 "$SINGBOX_DIR/certs/$clave.key" 2>/dev/null
+}
+
+sb_hysteria_engine() {  # singbox|apernet (instalación anterior se respeta)
+    local e; e="$(ssh_svc_get hysteria engine)"
+    if [[ "$e" == "singbox" || "$e" == "apernet" ]]; then echo "$e"; return; fi
+    if [[ -f /etc/hysteria/config.yaml && -x /usr/local/bin/hysteria ]]; then echo "apernet"; else echo "singbox"; fi
+}
+
+sb_users_count() {  # clave
+    python3 -c "import json;d=json.load(open('$DATA_FILE'));print(len(d.get('ssh',{}).get('services',{}).get('$1',{}).get('users',[])))"
+}
+
+sb_user_add() {  # clave nombre uuid contraseña (uuid vacío en hysteria)
+    SB_PASS="$4" python3 - "$DATA_FILE" "$1" "$2" "$3" <<'PY'
+import json, os, sys
+f, clave, nombre, uuid = sys.argv[1:5]
+d = json.load(open(f)); s = d["ssh"]["services"][clave]
+users = s.setdefault("users", [])
+if any(u["name"] == nombre for u in users):
+    sys.exit(2)
+u = {"name": nombre, "password": os.environ["SB_PASS"]}
+if clave == "tuic":
+    u["uuid"] = uuid
+users.append(u)
+json.dump(d, open(f, "w"), indent=2)
+PY
+}
+
+sb_gen_pass() { python3 -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(12)))"; }
+
+sb_links() {  # clave -> "nombre  enlace" por usuario
+    python3 - "$DATA_FILE" "$1" "$(server_address)" <<'PY'
+import json, sys
+from urllib.parse import quote
+f, clave, host = sys.argv[1:4]
+s = json.load(open(f)).get("ssh", {}).get("services", {}).get(clave, {})
+port = (s.get("ports") or [s.get("port", 443)])[0]
+for u in s.get("users", []):
+    if clave == "tuic":
+        link = (f"tuic://{u['uuid']}:{quote(u['password'], safe='')}@{host}:{port}"
+                f"?sni={quote(host, safe='')}&congestion_control=bbr&udp_relay_mode=native"
+                f"&alpn=h3&allow_insecure=1#{quote(u['name'], safe='')}")
+    else:
+        link = (f"hysteria2://{quote(u['password'], safe='')}@{host}:{port}/"
+                f"?insecure=1&sni={quote(host, safe='')}#XRAYPRO-{quote(u['name'], safe='')}")
+    print(f"{u['name']}  {link}")
+PY
+}
+
+sb_write_config() {  # clave -> $SINGBOX_DIR/<clave>.json (un inbound por puerto)
+    mkdir -p "$SINGBOX_DIR"
+    python3 - "$DATA_FILE" "$1" "$SINGBOX_DIR" <<'PY'
+import json, os, sys
+f, clave, sbdir = sys.argv[1:4]
+s = json.load(open(f))["ssh"]["services"][clave]
+ports = [int(p) for p in s.get("ports", [s.get("port", 443)]) if str(p).isdigit()]
+users = []
+for u in s.get("users", []):
+    if clave == "tuic":
+        users.append({"name": u["name"], "uuid": u["uuid"], "password": u["password"]})
+    else:
+        users.append({"name": u["name"], "password": u["password"]})
+inbounds = []
+for port in ports:
+    ib = {"type": clave if clave == "tuic" else "hysteria2",
+          "tag": f"xraypro-{clave}-{port}", "listen": "::", "listen_port": port,
+          "users": users,
+          "tls": {"enabled": True, "alpn": ["h3"],
+                  "certificate_path": f"{sbdir}/certs/{clave}.crt",
+                  "key_path": f"{sbdir}/certs/{clave}.key"}}
+    if clave == "tuic":
+        ib["congestion_control"] = "bbr"; ib["zero_rtt_handshake"] = False
+    else:
+        ib["masquerade"] = "https://www.bing.com"
+    inbounds.append(ib)
+conf = {"log": {"level": "warning"}, "inbounds": inbounds,
+        "outbounds": [{"type": "direct", "tag": "direct"}]}
+path = f"{sbdir}/{clave}.json"
+with open(path, "w") as fh:
+    json.dump(conf, fh, indent=2)
+os.chmod(path, 0o600)
+PY
+}
+
+sb_apply() {  # clave: instala sing-box, genera config, valida y (re)arranca
+    local clave="$1" unit="xraypro-$1" nombre estado p
+    nombre="$(proto_nombre "$clave")"
+    singbox_install || return 1
+    singbox_cert "$clave"
+    sb_write_config "$clave"
+    if ! "$SINGBOX_BIN" check -c "$SINGBOX_DIR/$clave.json" >/dev/null 2>&1; then
+        err "La config de $nombre no validó; no toqué el servicio. Detalle:"
+        "$SINGBOX_BIN" check -c "$SINGBOX_DIR/$clave.json" 2>&1 | tail -5
+        return 1
+    fi
+    cat > "/etc/systemd/system/$unit.service" <<EOF
+[Unit]
+Description=XRAYPRO $nombre (sing-box)
+After=network.target
+
+[Service]
+User=root
+ExecStart=$SINGBOX_BIN run -c $SINGBOX_DIR/$clave.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$unit" >/dev/null 2>&1
+    systemctl restart "$unit" 2>/dev/null || true
+    for p in $(ssh_ports_get "$clave" | tr ',' ' '); do ssh_fw_open "$p" udp; done
+    sleep 1
+    estado="$(systemctl is-active "$unit" 2>/dev/null)"
+    render_card cyan "$nombre CONFIGURADO (sing-box)" \
+        "Estado:  $(marca_estado "$estado")" \
+        "Servidor: $(server_address)" \
+        "Puerto UDP: $(ssh_ports_get "$clave") (443 UDP no choca con 443 TCP)" \
+        "Usuarios: $(sb_users_count "$clave") · enlaces abajo" \
+        "Abre el UDP en el firewall del proveedor (ej. OVH) si no conecta."
+    sb_links "$clave"
+    if [[ "$estado" != "active" ]]; then
+        warn "El servicio no arrancó. Registro:"
+        journalctl -u "$unit" -n 8 --no-pager 2>/dev/null | tail -8
+        return 1
+    fi
+}
+
+sb_ensure_user() {  # clave: si no hay usuarios, crea el primero
+    local clave="$1" nombre pass uuid=""
+    [[ "$(sb_users_count "$clave")" -gt 0 ]] && return 0
+    echo "Primer usuario de $(proto_nombre "$clave"):"
+    read -rp "Nombre [usuario1]: " nombre; nombre="${nombre:-usuario1}"
+    read -rp "Contraseña [Enter = generar]: " pass; pass="${pass:-$(sb_gen_pass)}"
+    if [[ "$clave" == "tuic" ]]; then
+        read -rp "UUID [Enter = generar]: " uuid
+        [[ -n "$uuid" ]] || uuid="$(python3 -c 'import uuid;print(uuid.uuid4())')"
+    fi
+    sb_user_add "$clave" "$nombre" "$uuid" "$pass" || { err "No pude crear el usuario."; return 1; }
+    ok "Usuario $nombre creado."
+}
+
+sb_user_create() {  # clave
+    local clave="$1" nombre pass uuid=""
+    if [[ "$clave" == "hysteria" && "$(sb_hysteria_engine)" == "apernet" ]]; then
+        warn "Hysteria2 está con el motor anterior (apernet, una sola contraseña)."
+        warn "Para usuarios por contraseña: opción 9) Migrar a sing-box."
+        return
+    fi
+    read -rp "Nombre del usuario: " nombre
+    [[ "$nombre" =~ ^[a-zA-Z0-9_-]{1,32}$ ]] || { err "Nombre no válido (letras, números, - y _)."; return; }
+    read -rp "Contraseña [Enter = generar]: " pass; pass="${pass:-$(sb_gen_pass)}"
+    if [[ "$clave" == "tuic" ]]; then
+        read -rp "UUID [Enter = generar]: " uuid
+        [[ -n "$uuid" ]] || uuid="$(python3 -c 'import uuid;print(uuid.uuid4())')"
+    fi
+    if ! sb_user_add "$clave" "$nombre" "$uuid" "$pass"; then
+        err "Ese usuario ya existe."; return
+    fi
+    ok "Usuario $nombre creado en $(proto_nombre "$clave")."
+    if [[ -f "$SINGBOX_DIR/$clave.json" ]]; then
+        sb_apply "$clave"
+    else
+        info "Configura el protocolo (opción 1) para activarlo. Enlace:"
+        sb_links "$clave" | grep "^$nombre "
+    fi
+}
+
+sb_user_list() {  # clave
+    local clave="$1"
+    if [[ "$clave" == "hysteria" && "$(sb_hysteria_engine)" == "apernet" ]]; then
+        warn "Motor anterior (apernet): una sola contraseña para todos."
+        warn "Para usuarios por contraseña: opción 9) Migrar a sing-box."
+        return
+    fi
+    echo "Usuarios de $(proto_nombre "$clave") (puerto UDP $(ssh_ports_get "$clave")):"
+    if [[ "$(sb_users_count "$clave")" -eq 0 ]]; then
+        echo "  (ninguno todavía; crea uno con la opción 6)"
+    else
+        sb_links "$clave" | sed 's/^/  /'
+    fi
+}
+
+sb_user_delete() {  # clave
+    local clave="$1" nombre
+    sb_user_list "$clave"
+    [[ "$(sb_users_count "$clave")" -eq 0 ]] && return
+    read -rp "Nombre del usuario a borrar: " nombre
+    if python3 - "$DATA_FILE" "$clave" "$nombre" <<'PY'
+import json, sys
+f, clave, nombre = sys.argv[1:4]
+d = json.load(open(f)); s = d["ssh"]["services"][clave]
+antes = len(s.get("users", []))
+s["users"] = [u for u in s.get("users", []) if u["name"] != nombre]
+json.dump(d, open(f, "w"), indent=2)
+sys.exit(0 if len(s["users"]) < antes else 1)
+PY
+    then
+        ok "Usuario $nombre borrado."
+        [[ -f "$SINGBOX_DIR/$clave.json" ]] && sb_apply "$clave"
+    else
+        err "No encontré ese usuario."
+    fi
+}
+
+setup_tuic() {
+    local lista; lista="$(ssh_ask_ports tuic)"
+    ssh_ports_set tuic "$lista"; ssh_svc_set tuic enabled True
+    sb_ensure_user tuic || return
+    sb_apply tuic
+}
+
+setup_hysteria_singbox() {
+    local lista; lista="$(ssh_ask_ports hysteria)"
+    ssh_ports_set hysteria "$lista"; ssh_svc_set hysteria enabled True
+    ssh_svc_set hysteria engine singbox
+    sb_ensure_user hysteria || return
+    sb_apply hysteria
+}
+
+hysteria_migrar_singbox() {
+    if [[ "$(sb_hysteria_engine)" != "apernet" ]]; then
+        info "Hysteria2 ya está con sing-box (usuarios por contraseña)."
+        return
+    fi
+    local r pass nombre
+    warn "Migra Hysteria2 al motor sing-box: mismo puerto UDP, usuarios con"
+    warn "contraseña propia. Tu contraseña actual queda como primer usuario,"
+    warn "así el enlace que ya tienes sigue funcionando. /etc/hysteria se"
+    warn "conserva intacto como respaldo."
+    read -rp "¿Migrar ahora? [s/N]: " r
+    [[ "$r" =~ ^[sS]$ ]] || { info "Cancelado; no cambié nada."; return; }
+    pass="$(grep -m1 '^password:' /etc/hysteria/config.yaml 2>/dev/null | cut -d' ' -f2- | tr -d '"')"
+    [[ -n "$pass" ]] || pass="$(sb_gen_pass)"
+    nombre="usuario1"
+    [[ "$(sb_users_count hysteria)" -eq 0 ]] && sb_user_add hysteria "$nombre" "" "$pass"
+    cp /etc/systemd/system/xraypro-hysteria.service /etc/systemd/system/xraypro-hysteria.service.apernet-bak 2>/dev/null
+    ssh_svc_set hysteria engine singbox; ssh_svc_set hysteria enabled True
+    if sb_apply hysteria; then
+        ok "Hysteria2 migrado a sing-box. Crea más usuarios con la opción 6."
+    else
+        err "La migración no arrancó; vuelvo al motor anterior (apernet)."
+        ssh_svc_set hysteria engine apernet
+        cp /etc/systemd/system/xraypro-hysteria.service.apernet-bak /etc/systemd/system/xraypro-hysteria.service 2>/dev/null
+        systemctl daemon-reload; systemctl restart xraypro-hysteria 2>/dev/null || true
+    fi
+}
+
 setup_hysteria() {
+    if [[ "$(sb_hysteria_engine)" == "apernet" ]]; then
+        info "Hysteria2 con motor anterior (apernet) en /etc/hysteria: lo respeto."
+        info "Para usuarios por contraseña: opción 9) Migrar a sing-box."
+        setup_hysteria_legacy
+    else
+        setup_hysteria_singbox
+    fi
+}
+
+setup_hysteria_legacy() {
+    ssh_svc_set hysteria engine apernet
     local lista; lista="$(ssh_ask_ports hysteria)"
     ssh_ports_set hysteria "$lista"; ssh_svc_set hysteria enabled True
     read -rp "Contraseña Hysteria2: " pass
@@ -7240,7 +7566,7 @@ monitor_protocolos() {
     while true; do
         clear
         local lineas=()
-        for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr; do
+        for svc in openssh dropbear stunnel sslh ws wss squid openvpn udpgw slowdns bhttp udpcustom hysteria hcr tuic; do
             local unit estado puertos nombre
             unit="$(ssh_proto_unit "$svc")"
             estado="$(systemctl is-active "$unit" 2>/dev/null)"
@@ -7253,6 +7579,7 @@ monitor_protocolos() {
                 udpgw) nombre="UDPGW" ;; slowdns) nombre="SlowDNS" ;;
                 bhttp) nombre="BHTTP" ;; udpcustom) nombre="UDP-Custom" ;;
                 hysteria) nombre="UDP-Hysteria" ;; hcr) nombre="HCR" ;;
+                tuic) nombre="TUIC" ;;
                 *) nombre="$svc" ;;
             esac
             lineas+=("$(printf '%-14s :%-12s %s' "$nombre" "$puertos" "$(marca_estado "$estado")")")

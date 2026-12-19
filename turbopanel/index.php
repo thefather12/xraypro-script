@@ -11,7 +11,7 @@ function tp_ib_form($csrf,$ib=null){
  if($edit) echo '<input type="hidden" name="id" value="'.(int)$ib['id'].'">';
  echo '<section class="ibsec"><h3>Básico</h3>';
  tp_ib_field('Nombre','<input name="tag" placeholder="nombre (ej. CLR-SV)" value="'.tp_e($v('tag')).'"'.($edit?'':' required').'>');
- tp_ib_field('Protocolo',tp_ib_select('protocol',['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks'],$v('protocol','vless')));
+ tp_ib_field('Protocolo',tp_ib_select('protocol',['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC (UDP, sing-box)','hysteria2'=>'Hysteria2 (UDP, sing-box)'],$v('protocol','vless')));
  tp_ib_field('Puerto','<input name="port" type="number" placeholder="puerto" value="'.tp_e($v('port')).'"'.($edit?'':' required').'>');
  tp_ib_field('Transporte',tp_ib_select('network',['xhttp'=>'XHTTP','ws'=>'WS','tcp'=>'TCP','grpc'=>'gRPC','httpupgrade'=>'HTTPUpgrade'],$v('network','xhttp')));
  tp_ib_field('Seguridad',tp_ib_select('security',['none'=>'Sin TLS','tls'=>'TLS (autofirmado)','reality'=>'Reality'],$v('security','none')));
@@ -30,7 +30,7 @@ function tp_ib_form($csrf,$ib=null){
  tp_ib_field('Sniffing',tp_ib_select('sniffing',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('sniffing',0)));
  tp_ib_field('TLS mín',tp_ib_select('tls_min',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_min','')));
  tp_ib_field('TLS máx',tp_ib_select('tls_max',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_max','')));
- echo '</section><button class="ibsubmit">'.($edit?'Guardar':'Crear inbound').'</button></form>';
+ echo '</section><p><small>TUIC/Hysteria2 van por UDP con sing-box (certificado autofirmado, alpn h3): el puerto es UDP — 443 UDP no choca con 443 TCP — y hay que abrir ese UDP en el firewall del proveedor (ej. OVH). Transporte/Seguridad no aplican a TUIC/Hysteria2.</small></p><button class="ibsubmit">'.($edit?'Guardar':'Crear inbound').'</button></form>';
 }
 function tp_user_form($csrf,$kind,$u=null){
  $edit=$u!==null; $v=function($k,$d='')use($u){ return $u[$k]??$d; };
@@ -43,8 +43,8 @@ function tp_user_form($csrf,$kind,$u=null){
  else {
    tp_ib_field('Protocolo',tp_ib_select('protocol',['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC','hysteria2'=>'Hysteria2'],$v('protocol','vless')));
    tp_ib_field('Puerto','<input name="port" type="number" placeholder="puerto" value="'.tp_e($v('port')).'">');
-   if(!$edit){ $opts=['0'=>'— sin inbound —']; foreach(tp_inbounds() as $ib) $opts[(string)$ib['id']]=$ib['tag'].' '.strtoupper($ib['protocol']).' :'.$ib['port'];
-     tp_ib_field('Inbound',tp_ib_select('inbound_id',$opts,'0')); }
+   { $opts=['0'=>'— sin inbound —']; foreach(tp_inbounds() as $ib) $opts[(string)$ib['id']]=$ib['tag'].' '.strtoupper($ib['protocol']).' :'.$ib['port'].(in_array($ib['protocol'],['tuic','hysteria2'],true)?' UDP':'');
+     tp_ib_field('Inbound',tp_ib_select('inbound_id',$opts,(string)($u['inbound_id']??0))); }
  }
  if($edit) tp_ib_field('Estado',tp_ib_select('status',['active'=>'Activo','disabled'=>'Desactivado'],($u['status']==='active'?'active':'disabled')));
  echo '</section><section class="ibsec"><h3>Contacto</h3>';
@@ -142,7 +142,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                     if ($pass === '') $pass = substr(bin2hex(random_bytes(6)), 0, (int)($_POST['pass_len'] ?? 8));
                     try {
                         $db->prepare("INSERT INTO users(kind,username,password,uuid,end_date,gb_limit,email,phone,description,limit_conn,protocol,port,start_on_connect,valid_days,inbound_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-                           ->execute([$kind, $name, $kind === 'ssh' ? $pass : '', $kind === 'uuid' ? tp_uuid() : '', $end,
+                           ->execute([$kind, $name, $pass, $kind === 'uuid' ? tp_uuid() : '', $end,
                                max(0,(int)($_POST['gb'] ?? 0)), trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''),
                                trim($_POST['description'] ?? ''), max(1,(int)($_POST['limit_conn'] ?? 1)),
                                $_POST['protocol'] ?? 'vless', (int)($_POST['port'] ?? 0), $startOn, $days, (int)($_POST['inbound_id'] ?? 0)]);
@@ -199,8 +199,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
             case 'ib_create': case 'ib_edit': {
                 $tag = preg_replace('/[^A-Za-z0-9_-]/', '-', trim($_POST['tag'] ?? ''));
                 $port = (int)($_POST['port'] ?? 0);
-                $vals = [$tag, $_POST['protocol'] ?? 'vless', $port, $_POST['network'] ?? 'xhttp',
-                    $_POST['security'] ?? 'none', trim($_POST['host'] ?? ''), '/' . ltrim(trim($_POST['path'] ?? '/'), '/'),
+                $ibProto = in_array($_POST['protocol'] ?? 'vless', ['vless','vmess','trojan','shadowsocks','tuic','hysteria2'], true) ? $_POST['protocol'] : 'vless';
+                $vals = [$tag, $ibProto, $port,
+                    in_array($ibProto, ['tuic','hysteria2'], true) ? 'udp' : ($_POST['network'] ?? 'xhttp'),
+                    in_array($ibProto, ['tuic','hysteria2'], true) ? 'tls' : ($_POST['security'] ?? 'none'), trim($_POST['host'] ?? ''), '/' . ltrim(trim($_POST['path'] ?? '/'), '/'),
                     $_POST['mode'] ?? 'packet-up', trim($_POST['reality_dest'] ?? 'www.microsoft.com:443'),
                     in_array($_POST['fingerprint'] ?? 'chrome', ['chrome','firefox','safari','ios','android','edge','randomized','none'], true) ? $_POST['fingerprint'] : 'chrome',
                     in_array($_POST['alpn'] ?? '', ['','h2','http/1.1','h2,http/1.1'], true) ? $_POST['alpn'] : '',
@@ -215,7 +217,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                         $db->prepare("INSERT INTO inbounds(tag,protocol,port,network,security,host,path,mode,reality_dest,fingerprint,alpn,sni,service_name,flow,allow_insecure,sniffing,tls_min,tls_max) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")->execute($vals);
                     else { $vals[] = $id;
                         $db->prepare("UPDATE inbounds SET tag=?,protocol=?,port=?,network=?,security=?,host=?,path=?,mode=?,reality_dest=?,fingerprint=?,alpn=?,sni=?,service_name=?,flow=?,allow_insecure=?,sniffing=?,tls_min=?,tls_max=? WHERE id=?")->execute($vals); }
-                    tp_sync_queue(); flash('Inbound guardado. Se aplica a Xray en ≤1 min.');
+                    tp_sync_queue(); flash('Inbound guardado. Se aplica en ≤1 min (Xray o sing-box según el protocolo).');
                 } catch (Throwable $e) { flash('No se guardó: nombre repetido o puerto en uso.'); }
                 back('inbounds');
             }
@@ -225,7 +227,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
             case 'ib_delete':
                 $db->prepare("UPDATE users SET inbound_id=0 WHERE inbound_id=?")->execute([$id]);
                 $db->prepare("DELETE FROM inbounds WHERE id=?")->execute([$id]);
-                tp_sync_queue(); flash('Inbound borrado. Se aplica a Xray en ≤1 min.'); back('inbounds');
+                tp_sync_queue(); flash('Inbound borrado. Se aplica en ≤1 min.'); back('inbounds');
             case 'kill_user': tp_queue('kill_user', preg_replace('/[^a-z0-9_-]/', '', strtolower($_POST['username'] ?? '')));
                 flash('Desconexión encolada (cron de root ≤5 min).'); back('online');
             case 'kill_pid': tp_queue('kill_pid', (string)(int)($_POST['pid'] ?? 0));
@@ -452,11 +454,11 @@ $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
 
 
 <?php elseif ($page === 'inbounds'): $ibs = tp_inbounds(); $addr = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor'); $addr = explode(':', $addr)[0]; ?>
-<div class="card"><p class="syncpill">✓ Sincronización con Xray: <b><?=tp_e(tp_setting('xray_sync','pendiente: el cron de root aplica en ≤1 min'))?></b></p>
+<div class="card"><p class="syncpill">✓ Sincronización con Xray: <b><?=tp_e(tp_setting('xray_sync','pendiente: el cron de root aplica en ≤1 min'))?></b><br>✓ TUIC/Hysteria2 (sing-box): <b><?=tp_e(tp_setting('singbox_sync','pendiente: el cron de root aplica en ≤1 min'))?></b></p>
 <details open><summary>➕ Nuevo inbound</summary><?php tp_ib_form($csrf); ?></details>
 <table><tr><th>Nombre</th><th>Protocolo</th><th>Puerto</th><th>Red / Seguridad</th><th>Host / Path</th><th>Usuarios</th><th>Estado</th><th>Acciones</th></tr>
 <?php foreach ($ibs as $ib): $n = $db->prepare("SELECT COUNT(*) c FROM users WHERE inbound_id=?"); $n->execute([$ib['id']]); ?>
-<tr><td><b><?=tp_e($ib['tag'])?></b></td><td><?=strtoupper(tp_e($ib['protocol']))?></td><td><?=$ib['port']?></td>
+<tr><td><b><?=tp_e($ib['tag'])?></b></td><td><?=strtoupper(tp_e($ib['protocol']))?></td><td><?=$ib['port']?><?=in_array($ib['protocol'],['tuic','hysteria2'],true)?' UDP':''?></td>
 <td><?=tp_e($ib['network'])?> / <?=tp_e($ib['security'])?><br><small>fp <?=tp_e($ib['fingerprint']??'chrome')?> · alpn <?=tp_e(($ib['alpn']??'')?:'auto')?></small></td><td><?=tp_e($ib['host'])?><?=tp_e($ib['path'])?></td>
 <td><?=$n->fetch()['c']?></td><td class="<?=$ib['status']==='active'?'on':'off'?>"><?=$ib['status']==='active'?'activo':'desactivado'?></td>
 <td><details><summary>Editar</summary><?php tp_ib_form($csrf,$ib); ?></details>

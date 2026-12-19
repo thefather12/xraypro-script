@@ -7,6 +7,16 @@ licencia y sin llamadas externas.
 - CheckUser V2Ray puerto 89 integrado (`GET /?uuid=` -> `{"days":N}`).
 - Export de clientes Xray y usuarios sing-box.
 - SSH aplicado por cron de root cada 5 min; el panel web no tiene sudo.
+- Inbounds VLESS/VMess/Trojan/Shadowsocks por Xray (`apply-xray.php`) y
+  TUIC/Hysteria2 por sing-box (`apply-singbox.php`, servicio
+  `xraypro-singbox`, config `/etc/xraypro/singbox/panel.json`), ambos por
+  cron de root cada 1 min con validación y reversión si la config falla.
+  TUIC/Hysteria2 van por UDP (443 UDP no choca con 443 TCP; abrir el UDP en
+  el firewall del proveedor, ej. OVH), certificado autofirmado, contraseña
+  por usuario y enlace `tuic://` / `hysteria2://` listo para copiar.
+  El binario sing-box (oficial SagerNet, `/usr/local/bin/sing-box`, compartido
+  con XRAYPRO) lo descarga `install.sh` y, si falta, el propio
+  `apply-singbox.php` lo reintenta por cron.
 
 ## Instalación
 

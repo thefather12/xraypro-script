@@ -16,7 +16,7 @@ SOCK="/run/php/php${PHPV}-fpm.sock"
 systemctl enable --now "php${PHPV}-fpm" nginx cron
 
 mkdir -p "$DEST/data"
-cp "$SRC/index.php" "$SRC/lib.php" "$SRC/checkuser.php" "$SRC/apply-ssh.php" "$SRC/apply-xray.php" "$DEST/"
+cp "$SRC/index.php" "$SRC/lib.php" "$SRC/checkuser.php" "$SRC/apply-ssh.php" "$SRC/apply-xray.php" "$SRC/apply-singbox.php" "$DEST/"
 # Permisos correctos DESDE la instalación (la causa del 500 en XPanel)
 chown -R www-data:www-data "$DEST"
 chmod 775 "$DEST/data"; chmod 644 "$DEST"/*.php
@@ -41,7 +41,7 @@ server {
         include snippets/fastcgi-php.conf;
         fastcgi_pass unix:${SOCK};
     }
-    location ~ /(data|apply-ssh\.php|apply-xray\.php) { deny all; }
+    location ~ /(data|apply-ssh\.php|apply-xray\.php|apply-singbox\.php) { deny all; }
 }
 EOF
 ln -sf /etc/nginx/sites-available/turbopanel /etc/nginx/sites-enabled/turbopanel
@@ -62,9 +62,46 @@ EOF
 systemctl daemon-reload
 systemctl enable --now turbopanel-checkuser || echo "AVISO: puerto 89 ocupado (¿CheckUser del script?) — el panel igual funciona; decide cuál dejas."
 
+# sing-box (motor TUIC/Hysteria2): binario oficial SagerNet, compartido con
+# XRAYPRO en /usr/local/bin/sing-box. Si la descarga falla aquí, el cron
+# apply-singbox.php lo reintenta solo cada minuto.
+if [ ! -x /usr/local/bin/sing-box ]; then
+  case "$(uname -m)" in x86_64|amd64) SB_ARCH=amd64;; aarch64|arm64) SB_ARCH=arm64;; *) SB_ARCH="";; esac
+  if [ -n "$SB_ARCH" ]; then
+    SB_TAG=$(curl -sI --max-time 20 https://github.com/SagerNet/sing-box/releases/latest | tr -d '\r' | awk -F/ 'tolower($0) ~ /^location:/ {print $NF}')
+    [ -n "$SB_TAG" ] || SB_TAG=v1.14.10
+    SB_VER=${SB_TAG#v}; SB_TMP=$(mktemp -d)
+    if curl -L --fail --max-time 180 -o "$SB_TMP/sb.tar.gz" \
+        "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/sing-box-${SB_VER}-linux-${SB_ARCH}.tar.gz" \
+       && tar --no-same-owner -xzf "$SB_TMP/sb.tar.gz" -C "$SB_TMP"; then
+      install -m 755 "$SB_TMP/sing-box-${SB_VER}-linux-${SB_ARCH}/sing-box" /usr/local/bin/sing-box
+      echo "sing-box $SB_TAG instalado (TUIC/Hysteria2)."
+    else
+      echo "AVISO: no pude bajar sing-box; apply-singbox.php lo reintentará por cron."
+    fi
+    rm -rf "$SB_TMP"
+  fi
+fi
+mkdir -p /etc/xraypro/singbox/certs
+cat > /etc/systemd/system/xraypro-singbox.service <<EOF
+[Unit]
+Description=TURBO PANEL sing-box (TUIC/Hysteria2)
+After=network.target
+[Service]
+User=root
+ExecStart=/usr/local/bin/sing-box run -c /etc/xraypro/singbox/panel.json
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable xraypro-singbox >/dev/null 2>&1 || true
+
 # Aplicar usuarios SSH cada 5 min como root (el panel web no tiene sudo)
 { echo "*/5 * * * * root /usr/bin/php ${DEST}/apply-ssh.php >/dev/null 2>&1"
-  echo "* * * * * root /usr/bin/php ${DEST}/apply-xray.php >/dev/null 2>&1"; } > /etc/cron.d/turbopanel
+  echo "* * * * * root /usr/bin/php ${DEST}/apply-xray.php >/dev/null 2>&1"
+  echo "* * * * * root /usr/bin/php ${DEST}/apply-singbox.php >/dev/null 2>&1"; } > /etc/cron.d/turbopanel
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then ufw allow "${PORT}/tcp"; ufw allow 89/tcp; fi
 

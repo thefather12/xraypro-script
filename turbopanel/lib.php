@@ -106,9 +106,26 @@ function tp_queue(string $action, string $param = ''): void {
     tp_db()->prepare("INSERT INTO action_queue(action,param) VALUES(?,?)")->execute([$action, $param]);
 }
 
-function tp_sync_queue(): void { tp_queue('sync_xray'); } // lo aplica apply-xray.php (cron root ≤1 min)
+function tp_sync_queue(): void { tp_queue('sync_xray'); tp_queue('sync_singbox'); } // apply-xray.php + apply-singbox.php (cron root ≤1 min)
 function tp_inbounds(): array { return tp_db()->query("SELECT * FROM inbounds ORDER BY id")->fetchAll(); }
+function tp_user_password(array $u): string {
+    // Contraseña por usuario para TUIC/Hysteria2: se genera una vez y queda en la BD.
+    if (!empty($u['password'])) return $u['password'];
+    $pass = bin2hex(random_bytes(8));
+    try { tp_db()->prepare("UPDATE users SET password=? WHERE id=?")->execute([$pass, $u['id']]); } catch (Throwable $e) {}
+    return $pass;
+}
 function tp_user_link(array $u, ?array $ib, string $addr): string {
+    $proto0 = $ib['protocol'] ?? ($u['protocol'] ?? 'vless');
+    if ($proto0 === 'tuic' || $proto0 === 'hysteria2') {
+        $port = $ib ? (int)$ib['port'] : (int)($u['port'] ?: 443);
+        $sni = $ib ? (($ib['sni'] ?? '') ?: (($ib['host'] ?? '') ?: $addr)) : $addr;
+        $pass = rawurlencode(tp_user_password($u)); $name = rawurlencode($u['username']);
+        if ($proto0 === 'tuic')
+            return "tuic://{$u['uuid']}:$pass@$addr:$port?sni=" . urlencode($sni)
+                 . "&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#$name";
+        return "hysteria2://$pass@$addr:$port/?insecure=1&sni=" . urlencode($sni) . "#$name";
+    }
     if (!$ib) return ($u['protocol'] ?? 'vless') . '://' . $u['uuid'] . '@' . $addr . ':' . ($u['port'] ?: 443) . '#' . $u['username'];
     $proto = $ib['protocol']; $net = $ib['network']; $sec = $ib['security'];
     $host = $ib['host']; $path = $net === 'grpc' ? (($ib['service_name'] ?? '') ?: 'grpc') : ($ib['path'] ?: '/'); $name = rawurlencode($u['username']);

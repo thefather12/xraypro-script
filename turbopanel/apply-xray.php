@@ -39,6 +39,8 @@ tp_sync_traffic($db, $XRAY_BIN);
 $inbounds = $db->query("SELECT * FROM inbounds ORDER BY id")->fetchAll();
 $panelIbs = [];
 foreach ($inbounds as $ib) {
+    // TUIC/Hysteria2 no son de Xray: los aplica apply-singbox.php (sing-box).
+    if (in_array($ib['protocol'], ['tuic', 'hysteria2'], true)) continue;
     // Reality: generar llaves si faltan y guardarlas (la pública va en el enlace)
     if ($ib['security'] === 'reality' && empty($ib['reality_private'])) {
         $out = (string)@shell_exec(escapeshellarg($XRAY_BIN) . ' x25519 2>/dev/null');
