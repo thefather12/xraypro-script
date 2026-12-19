@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.47"
+XRAYPRO_VERSION="5.49"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -319,7 +319,7 @@ def gen_config(data):
             settings = {"clients": clients}
         entry = {"tag": ib["tag"], "listen": "0.0.0.0", "port": ib["port"],
                  "protocol": proto, "settings": settings,
-                 "sniffing": {"enabled": False, "destOverride": ["http", "tls"]}}
+                 "sniffing": {"enabled": bool(ib.get("sniffing", 0)), "destOverride": ["http", "tls", "quic"]}}
         if proto not in ("shadowsocks", "socks", "http"):
             net = ib.get("network", "xhttp")
             sec = ib.get("security", "none")
@@ -337,7 +337,7 @@ def gen_config(data):
             elif net == "tcp":
                 stream["tcpSettings"] = {"header": {"type": "none"}}
             elif net == "grpc":
-                stream["grpcSettings"] = {"serviceName": ib.get("host", "") or "grpc"}
+                stream["grpcSettings"] = {"serviceName": ib.get("serviceName") or ib.get("host", "") or "grpc"}
             elif net == "httpupgrade":
                 stream["httpupgradeSettings"] = {"host": ib.get("host", ""), "path": ib.get("path", "/")}
             elif net == "mkcp":
@@ -346,13 +346,18 @@ def gen_config(data):
                 dest = ib.get("realityDest", "www.microsoft.com:443")
                 stream["realitySettings"] = {
                     "show": False, "dest": dest, "xver": 0,
-                    "serverNames": [dest.rsplit(":", 1)[0]],
+                    "serverNames": [ib.get("sni") or dest.rsplit(":", 1)[0]],
                     "privateKey": ib.get("realityPrivateKey", ""),
                     "shortIds": [ib.get("realityShortId", "")]}
             elif sec == "tls":
-                stream["tlsSettings"] = {"certificates": [{
+                _tls = {"certificates": [{
                     "certificateFile": f"/etc/xraypro/certs/{ib['tag']}.crt",
                     "keyFile": f"/etc/xraypro/certs/{ib['tag']}.key"}]}
+                if ib.get("alpn"): _tls["alpn"] = [a.strip() for a in ib["alpn"].split(",") if a.strip()]
+                if ib.get("sni"): _tls["serverName"] = ib["sni"]
+                if ib.get("tlsMin"): _tls["minVersion"] = ib["tlsMin"]
+                if ib.get("tlsMax"): _tls["maxVersion"] = ib["tlsMax"]
+                stream["tlsSettings"] = _tls
             entry["streamSettings"] = stream
         inbounds.append(entry)
     config = {"log": {"loglevel": "warning"}, "stats": {},
@@ -393,28 +398,34 @@ def user_link(data, ib, c):
         v = {"v": "2", "ps": c["name"], "add": addr, "port": str(ib["port"]),
              "id": c["uuid"], "aid": "0", "scy": "auto", "net": net,
              "type": "none", "host": host, "path": path,
-             "tls": "tls" if sec == "tls" else "", "sni": addr if sec == "tls" else "",
-         "fp": "chrome" if sec == "tls" else "", "allowInsecure": "1" if sec == "tls" else ""}
+             "tls": "tls" if sec == "tls" else "", "sni": (sni or addr) if sec == "tls" else "",
+         "fp": (fp if fp != "none" else "") if sec == "tls" else "",
+         "alpn": alpn if sec == "tls" else "",
+         "allowInsecure": str(int(ib.get("allowInsecure", 1))) if sec == "tls" else ""}
         return "vmess://" + base64.b64encode(json.dumps(v).encode()).decode()
     if proto == "vless":
         q = f"encryption=none&type={net}&host={host}&path={path}"
         if sec == "reality":
             dest = ib.get("realityDest", "www.microsoft.com:443")
-            q += (f"&security=reality&sni={dest.rsplit(':',1)[0]}&fp=chrome"
+            q += (f"&security=reality&sni={ib.get('sni') or dest.rsplit(':',1)[0]}&fp={ib.get('fingerprint','chrome')}"
                   f"&pbk={ib.get('realityPublicKey','')}&sid={ib.get('realityShortId','')}")
+            if ib.get("alpn"): q += f"&alpn={ib['alpn']}"
             if net == "tcp":
                 q += "&flow=xtls-rprx-vision"
         elif sec == "tls":
-            q += f"&security=tls&sni={addr}&fp=chrome&allowInsecure=1"
+            q += f"&security=tls&sni={ib.get('sni') or addr}&fp={ib.get('fingerprint','chrome')}&allowInsecure={int(ib.get('allowInsecure',1))}"
+            if ib.get("alpn"): q += f"&alpn={ib['alpn']}"
         return f"vless://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}"
     if proto == "trojan":
         q = f"type={net}&host={host}&path={path}"
         if sec == "reality":
             dest = ib.get("realityDest", "www.microsoft.com:443")
-            q += (f"&security=reality&sni={dest.rsplit(':',1)[0]}&fp=chrome"
+            q += (f"&security=reality&sni={ib.get('sni') or dest.rsplit(':',1)[0]}&fp={ib.get('fingerprint','chrome')}"
                   f"&pbk={ib.get('realityPublicKey','')}&sid={ib.get('realityShortId','')}")
+            if ib.get("alpn"): q += f"&alpn={ib['alpn']}"
         elif sec == "tls":
-            q += f"&security=tls&sni={addr}&fp=chrome&allowInsecure=1"
+            q += f"&security=tls&sni={ib.get('sni') or addr}&fp={ib.get('fingerprint','chrome')}&allowInsecure={int(ib.get('allowInsecure',1))}"
+            if ib.get("alpn"): q += f"&alpn={ib['alpn']}"
         return f"trojan://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}"
     if proto == "shadowsocks":
         userinfo = base64.urlsafe_b64encode(
@@ -7585,6 +7596,73 @@ submenu_predefinidos() {
     done
 }
 
+
+# Opciones avanzadas de inbound (mismas que TURBO PANEL). Enter = defecto.
+# Entrada: protocol network security + OPT_* actuales. Salida: OPT_*.
+inbound_options_ask() {
+    local protocol="$1" network="$2" security="$3" _o
+    OPT_FP="${OPT_FP:-chrome}"; OPT_ALPN="${OPT_ALPN:-}"; OPT_SNI="${OPT_SNI:-}"
+    OPT_SVC="${OPT_SVC:-}"; OPT_FLOW="${OPT_FLOW:-}"; OPT_AI="${OPT_AI:-1}"
+    OPT_SNIFF="${OPT_SNIFF:-0}"; OPT_TLSMIN="${OPT_TLSMIN:-}"; OPT_TLSMAX="${OPT_TLSMAX:-}"
+    render_card cyan "OPCIONES AVANZADAS (Enter = defecto)" \
+        "Fingerprint: $OPT_FP · ALPN: ${OPT_ALPN:-automático}" \
+        "SNI: ${OPT_SNI:-automático} · Sniffing: $OPT_SNIFF"
+    if [[ "$security" == "tls" || "$security" == "reality" ]]; then
+        render_submenu yellow "FINGERPRINT" "1) chrome" "2) firefox" "3) safari" "4) ios" "5) android" "6) edge" "7) randomized" "8) none"
+        read -rp "Elige [Enter=$OPT_FP]: " _o
+        case "$_o" in 1) OPT_FP=chrome;; 2) OPT_FP=firefox;; 3) OPT_FP=safari;; 4) OPT_FP=ios;; 5) OPT_FP=android;; 6) OPT_FP=edge;; 7) OPT_FP=randomized;; 8) OPT_FP=none;; esac
+        render_submenu yellow "ALPN" "1) Automático" "2) h2" "3) http/1.1" "4) h2 + http/1.1"
+        read -rp "Elige [Enter=${OPT_ALPN:-automático}]: " _o
+        case "$_o" in 1) OPT_ALPN="";; 2) OPT_ALPN="h2";; 3) OPT_ALPN="http/1.1";; 4) OPT_ALPN="h2,http/1.1";; esac
+        read -rp "SNI [Enter=${OPT_SNI:-automático}]: " _o; [[ -n "$_o" ]] && OPT_SNI="$_o"
+    fi
+    if [[ "$network" == "grpc" ]]; then
+        read -rp "ServiceName gRPC [Enter=${OPT_SVC:-grpc}]: " _o; OPT_SVC="${_o:-${OPT_SVC:-grpc}}"
+    fi
+    if [[ "$protocol" == "vless" && "$network" == "tcp" && "$security" != "none" ]]; then
+        render_submenu yellow "FLOW" "1) Automático (xtls-rprx-vision)" "2) Sin flow"
+        read -rp "Elige [Enter=automático]: " _o
+        case "$_o" in 1) OPT_FLOW="";; 2) OPT_FLOW="none";; esac
+    fi
+    if [[ "$security" == "tls" ]]; then
+        read -rp "allowInsecure (certificado autofirmado) [Enter=$OPT_AI, 1=sí 0=no]: " _o
+        [[ "$_o" == "0" || "$_o" == "1" ]] && OPT_AI="$_o"
+        render_submenu yellow "TLS MÍNIMO" "1) Automático" "2) 1.2" "3) 1.3"
+        read -rp "Elige [Enter=${OPT_TLSMIN:-automático}]: " _o
+        case "$_o" in 1) OPT_TLSMIN="";; 2) OPT_TLSMIN="1.2";; 3) OPT_TLSMIN="1.3";; esac
+        render_submenu yellow "TLS MÁXIMO" "1) Automático" "2) 1.2" "3) 1.3"
+        read -rp "Elige [Enter=${OPT_TLSMAX:-automático}]: " _o
+        case "$_o" in 1) OPT_TLSMAX="";; 2) OPT_TLSMAX="1.2";; 3) OPT_TLSMAX="1.3";; esac
+    fi
+    read -rp "Sniffing [Enter=$OPT_SNIFF, 1=encendido 0=apagado]: " _o
+    [[ "$_o" == "0" || "$_o" == "1" ]] && OPT_SNIFF="$_o"
+}
+
+edit_inbound_options() {
+    local idx; idx="$(pick_inbound)" || return
+    local vals protocol network security
+    vals="$(python3 - "$DATA_FILE" "$idx" <<'PY'
+import json,sys
+ib=json.load(open(sys.argv[1]))["inbounds"][int(sys.argv[2])]
+print("\t".join(str(x) for x in [ib.get("protocol",""),ib.get("network",""),ib.get("security","none"),
+ ib.get("fingerprint","chrome"),ib.get("alpn",""),ib.get("sni",""),ib.get("serviceName",""),
+ ib.get("flow",""),ib.get("allowInsecure",1),ib.get("sniffing",0),ib.get("tlsMin",""),ib.get("tlsMax","")]))
+PY
+)"
+    IFS=$'\t' read -r protocol network security OPT_FP OPT_ALPN OPT_SNI OPT_SVC OPT_FLOW OPT_AI OPT_SNIFF OPT_TLSMIN OPT_TLSMAX <<< "$vals"
+    inbound_options_ask "$protocol" "$network" "$security"
+    python3 - "$DATA_FILE" "$idx" "$OPT_FP" "$OPT_ALPN" "$OPT_SNI" "$OPT_SVC" "$OPT_FLOW" "$OPT_AI" "$OPT_SNIFF" "$OPT_TLSMIN" "$OPT_TLSMAX" <<'PY'
+import json,sys
+f,idx=sys.argv[1],int(sys.argv[2]); v=sys.argv[3:]
+data=json.load(open(f)); ib=data["inbounds"][idx]
+ib.update({"fingerprint":v[0],"alpn":v[1],"sni":v[2],"serviceName":v[3],"flow":v[4],
+ "allowInsecure":int(v[5]),"sniffing":int(v[6]),"tlsMin":v[7],"tlsMax":v[8]})
+json.dump(data,open(f,"w"),indent=2)
+PY
+    ok "Opciones del inbound actualizadas: fingerprint $OPT_FP · ALPN ${OPT_ALPN:-automático} · SNI ${OPT_SNI:-automático}"
+    apply_config
+}
+
 create_inbound() {
     render_submenu yellow "CREAR INBOUND · PROTOCOLO" \
         "1) VMess" "2) VLESS" "3) Trojan" "4) Shadowsocks" "5) SOCKS" "6) HTTP"
@@ -7642,10 +7720,17 @@ create_inbound() {
             [[ "$path" != /* ]] && path="/$path"
         fi
     fi
+    OPT_FP="chrome"; OPT_ALPN=""; OPT_SNI=""; OPT_SVC=""; OPT_FLOW=""; OPT_AI="1"; OPT_SNIFF="0"; OPT_TLSMIN=""; OPT_TLSMAX=""
+    if [[ "$protocol" != "shadowsocks" && "$protocol" != "socks" && "$protocol" != "http" ]]; then
+        [[ "$network" == "grpc" ]] && OPT_SVC="$host"
+        inbound_options_ask "$protocol" "$network" "$security"
+        [[ "$network" == "grpc" && -n "$OPT_SVC" ]] && host="$OPT_SVC"
+    fi
     render_card cyan "RESUMEN DEL INBOUND" \
         "Protocolo: $protocol" \
         "Transporte: $network" \
-        "Seguridad: $security"
+        "Seguridad: $security" \
+        "Fingerprint: $OPT_FP · ALPN: ${OPT_ALPN:-automático} · SNI: ${OPT_SNI:-automático}"
     read -rp "Puerto [443]: " port; port="${port:-443}"
     read -rp "Nombre del inbound [${protocol}-${port}]: " tag; tag="${tag:-${protocol}-${port}}"
     local dest=""
@@ -7664,9 +7749,10 @@ create_inbound() {
         fi
     fi
     local result
-    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" "$xmode" "$xpadding" "$vdec" "$venc" <<'PY'
+    result="$(python3 - "$DATA_FILE" "$tag" "$protocol" "$network" "$port" "$host" "$path" "$security" "$dest" "$xmode" "$xpadding" "$vdec" "$venc" "$OPT_FP" "$OPT_ALPN" "$OPT_SNI" "$OPT_SVC" "$OPT_FLOW" "$OPT_AI" "$OPT_SNIFF" "$OPT_TLSMIN" "$OPT_TLSMAX" <<'PY'
 import json, sys, base64, os, subprocess
 f, tag, protocol, network, port, host, path, security, dest, xmode, xpadding, vdec, venc = sys.argv[1:14]
+fp, alpn, sni, svc, flow, ai, sniff, tlsmin, tlsmax = sys.argv[14:23]
 data = json.load(open(f))
 if any(ib["port"] == int(port) for ib in data["inbounds"]):
     print("PUERTO_OCUPADO"); sys.exit(0)
@@ -7674,7 +7760,10 @@ if any(ib["tag"] == tag for ib in data["inbounds"]):
     print("NOMBRE_OCUPADO"); sys.exit(0)
 ib = {"tag": tag, "protocol": protocol, "network": network,
       "port": int(port), "host": host, "path": path,
-      "mode": xmode, "padding": xpadding, "clients": [], "security": security}
+      "mode": xmode, "padding": xpadding, "clients": [], "security": security,
+      "fingerprint": fp, "alpn": alpn, "sni": sni, "serviceName": svc,
+      "flow": flow, "allowInsecure": int(ai), "sniffing": int(sniff),
+      "tlsMin": tlsmin, "tlsMax": tlsmax}
 if vdec:
     ib["vlessDecryption"] = vdec; ib["vlessEncryption"] = venc
 if protocol == "shadowsocks":
@@ -7714,6 +7803,8 @@ PY
         "Servidor: $(server_address)" \
         "Puerto: $port · Protocolo: $protocol · Transporte: $network" \
         "Ruta: $path · TLS: $security" \
+        "Fingerprint: $OPT_FP · ALPN: ${OPT_ALPN:-automático} · SNI: ${OPT_SNI:-automático}" \
+        "Flow: ${OPT_FLOW:-automático} · allowInsecure: $OPT_AI · Sniffing: $OPT_SNIFF" \
         "Crea el usuario en Usuarios UUID y su enlace sale con el cifrado incluido."
     if [[ -n "$venc" ]]; then
         echo "CIFRADO VLESS (campo del Gen):"
@@ -7784,7 +7875,12 @@ for ib in data.get("inbounds", []):
             clients.append({"password": c["uuid"], "email": c["name"]})
         else:
             _cl = {"id": c["uuid"], "email": c["name"]}
-            if ib["protocol"] == "vless" and ib.get("security") == "reality" and ib.get("network", "xhttp") == "tcp":
+            _flow = ib.get("flow", "")
+            if ib["protocol"] == "vless" and _flow == "none":
+                pass
+            elif ib["protocol"] == "vless" and _flow:
+                _cl["flow"] = _flow
+            elif ib["protocol"] == "vless" and ib.get("security") in ("reality", "tls") and ib.get("network", "xhttp") == "tcp":
                 _cl["flow"] = "xtls-rprx-vision"
             clients.append(_cl)
     if ib["protocol"] == "vmess":
@@ -7814,7 +7910,7 @@ for ib in data.get("inbounds", []):
         stream["security"] = "reality"
         stream["realitySettings"] = {
             "show": False, "dest": dest, "xver": 0,
-            "serverNames": [dest.rsplit(":", 1)[0]],
+            "serverNames": [ib.get("sni") or dest.rsplit(":", 1)[0]],
             "privateKey": ib.get("realityPrivateKey", ""),
             "shortIds": [ib.get("realityShortId", "")],
         }
@@ -7822,10 +7918,19 @@ for ib in data.get("inbounds", []):
         import os
         d = os.path.dirname(sys.argv[2])
         stream["security"] = "tls"
-        stream["tlsSettings"] = {"certificates": [{
+        _tls = {"certificates": [{
             "certificateFile": d + "/xraypro.crt",
             "keyFile": d + "/xraypro.key",
         }]}
+        if ib.get("alpn"):
+            _tls["alpn"] = [a.strip() for a in ib["alpn"].split(",") if a.strip()]
+        if ib.get("sni"):
+            _tls["serverName"] = ib["sni"]
+        if ib.get("tlsMin"):
+            _tls["minVersion"] = ib["tlsMin"]
+        if ib.get("tlsMax"):
+            _tls["maxVersion"] = ib["tlsMax"]
+        stream["tlsSettings"] = _tls
     if net == "xhttp":
         stream["xhttpSettings"] = {
             "host": ib.get("host", ""), "path": _path,
@@ -7836,11 +7941,17 @@ for ib in data.get("inbounds", []):
         stream["wsSettings"] = {"host": ib.get("host", ""), "path": _path}
     elif net == "tcp":
         stream["tcpSettings"] = {"header": {"type": "none"}}
+    elif net == "grpc":
+        stream["grpcSettings"] = {"serviceName": ib.get("serviceName") or ib.get("host") or "grpc"}
+    elif net == "httpupgrade":
+        stream["httpupgradeSettings"] = {"host": ib.get("host", ""), "path": _path}
+    elif net == "mkcp":
+        stream["kcpSettings"] = {"header": {"type": "none"}}
     inbounds.append({
         "tag": ib["tag"], "listen": "0.0.0.0", "port": ib["port"],
         "protocol": ib["protocol"], "settings": settings,
         "streamSettings": stream,
-        "sniffing": {"enabled": False, "destOverride": ["http", "tls"]},
+        "sniffing": {"enabled": bool(ib.get("sniffing", 0)), "destOverride": ["http", "tls", "quic"]},
     })
 config = {
     "log": {"loglevel": "warning"},
@@ -7988,6 +8099,9 @@ data = json.load(open(f)); ib = data["inbounds"][idx]
 c = next(x for x in ib["clients"] if x["uuid"].lower() == uuid.lower())
 proto = ib["protocol"]; net = ib.get("network", "xhttp")
 sec = ib.get("security", "none"); host = ib.get("host", ""); path = ib.get("path", "/")
+fp = ib.get("fingerprint", "chrome"); alpn = ib.get("alpn", ""); sni = ib.get("sni", "")
+if net == "grpc":
+    path = ib.get("serviceName") or host or "grpc"
 if proto == "vmess":
     v = {"v": "2", "ps": c["name"], "add": addr, "port": str(ib["port"]),
          "id": c["uuid"], "aid": "0", "scy": "auto", "net": net,
@@ -8001,12 +8115,25 @@ elif proto in ("vless", "trojan"):
         q = "encryption=" + (ib.get("vlessEncryption") or "none") + "&" + q
     if sec == "reality":
         dest = ib.get("realityDest", "www.microsoft.com:443")
-        q += (f"&security=reality&sni={dest.rsplit(':',1)[0]}&fp=chrome"
-              f"&pbk={ib.get('realityPublicKey','')}&sid={ib.get('realityShortId','')}")
-        if proto == "vless" and net == "tcp":
+        q += (f"&security=reality&sni={sni or dest.rsplit(':',1)[0]}"
+              + (f"&fp={fp}" if fp and fp != "none" else "")
+              + f"&pbk={ib.get('realityPublicKey','')}&sid={ib.get('realityShortId','')}")
+        if alpn:
+            q += f"&alpn={alpn}"
+        _flow = ib.get("flow", "")
+        if proto == "vless" and _flow and _flow != "none":
+            q += f"&flow={_flow}"
+        elif proto == "vless" and net == "tcp" and _flow != "none":
             q += "&flow=xtls-rprx-vision"
     elif sec == "tls":
-        q += f"&security=tls&sni={addr}&fp=chrome&allowInsecure=1"
+        q += f"&security=tls&sni={sni or addr}" + (f"&fp={fp}" if fp and fp != "none" else "") + f"&allowInsecure={int(ib.get('allowInsecure', 1))}"
+        if alpn:
+            q += f"&alpn={alpn}"
+        _flow = ib.get("flow", "")
+        if proto == "vless" and _flow and _flow != "none":
+            q += f"&flow={_flow}"
+        elif proto == "vless" and net == "tcp" and _flow != "none":
+            q += "&flow=xtls-rprx-vision"
     print(f"{proto}://{c['uuid']}@{addr}:{ib['port']}?{q}#{c['name']}")
 elif proto == "shadowsocks":
     userinfo = base64.urlsafe_b64encode(
@@ -8264,11 +8391,12 @@ submenu_inbounds() {
             "1) Crear inbound" \
             "2) Listar inbounds" \
             "3) Borrar inbound" \
-            "4) Inbounds predefinidos"
+            "4) Inbounds predefinidos" \
+            "5) Editar opciones (fingerprint/ALPN/SNI...)"
         read -rp "Elige: " op
         case "$op" in
             1) create_inbound ;; 2) list_inbounds ;; 3) delete_inbound ;;
-            4) submenu_predefinidos ;;
+            4) submenu_predefinidos ;; 5) edit_inbound_options ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
     done

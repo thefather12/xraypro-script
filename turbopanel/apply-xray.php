@@ -39,8 +39,6 @@ tp_sync_traffic($db, $XRAY_BIN);
 $inbounds = $db->query("SELECT * FROM inbounds ORDER BY id")->fetchAll();
 $panelIbs = [];
 foreach ($inbounds as $ib) {
-    // VLESS sin TLS: par X25519 corto si falta (sin él conecta pero no da internet)
-    $ib = tp_ensure_vlessenc($ib);
     // Reality: generar llaves si faltan y guardarlas (la pública va en el enlace)
     if ($ib['security'] === 'reality' && empty($ib['reality_private'])) {
         $out = (string)@shell_exec(escapeshellarg($XRAY_BIN) . ' x25519 2>/dev/null');
@@ -86,8 +84,10 @@ foreach ($inbounds as $ib) {
         'realityPrivateKey' => $ib['reality_private'] ?? '',
         'realityPublicKey' => $ib['reality_public'] ?? '',
         'realityShortId' => $ib['reality_short'] ?? '',
-        'vlessDecryption' => $ib['vless_decryption'] ?? '',
-        'vlessEncryption' => $ib['vless_encryption'] ?? '',
+        'fingerprint' => $ib['fingerprint'] ?? 'chrome', 'alpn' => $ib['alpn'] ?? '', 'sni' => $ib['sni'] ?? '',
+        'serviceName' => $ib['service_name'] ?? '', 'flow' => $ib['flow'] ?? '',
+        'allowInsecure' => (int)($ib['allow_insecure'] ?? 1), 'sniffing' => (int)($ib['sniffing'] ?? 0),
+        'tlsMin' => $ib['tls_min'] ?? '', 'tlsMax' => $ib['tls_max'] ?? '',
         'source' => 'turbopanel', 'clients' => $clients,
     ];
 }
@@ -115,7 +115,7 @@ function tp_gen_config(array $data, string $certDir): array {
             if ($proto === 'vmess') $clients[] = ['id' => $cred, 'alterId' => 0, 'email' => $c['name']];
             elseif ($proto === 'vless') {
                 $cl = ['id' => $cred, 'email' => $c['name']];
-                if (($ib['security'] ?? '') === 'reality' && ($ib['network'] ?? '') === 'tcp') $cl['flow'] = 'xtls-rprx-vision';
+                $flow = ($ib['flow'] ?? '') ?: ((($ib['security'] ?? '') === 'reality' && ($ib['network'] ?? '') === 'tcp') ? 'xtls-rprx-vision' : ''); if ($flow !== '') $cl['flow'] = $flow;
                 if (!empty($ib['encryption'])) $cl['encryption'] = $ib['encryption'];
                 $clients[] = $cl;
             }
@@ -123,17 +123,14 @@ function tp_gen_config(array $data, string $certDir): array {
             elseif ($proto === 'socks' || $proto === 'http') $clients[] = ['user' => $c['name'], 'pass' => $cred];
         }
         if ($proto === 'vmess' || $proto === 'trojan') $settings = ['clients' => $clients];
-        elseif ($proto === 'vless') $settings = ['clients' => $clients,
-            // Sin TLS va el decryption guardado (X25519 corto); con TLS/Reality, none.
-            'decryption' => (($ib['security'] ?? 'none') === 'none' && !empty($ib['vlessDecryption']))
-                ? $ib['vlessDecryption'] : 'none'];
+        elseif ($proto === 'vless') $settings = ['clients' => $clients, 'decryption' => $ib['decryption'] ?? 'none'];
         elseif ($proto === 'shadowsocks') $settings = ['method' => $ib['method'] ?? '2022-blake3-aes-128-gcm',
             'password' => $ib['serverPassword'] ?? '', 'network' => 'tcp,udp', 'clients' => $clients];
         elseif ($proto === 'socks') $settings = ['auth' => 'password', 'accounts' => $clients, 'udp' => true];
         elseif ($proto === 'http') $settings = ['accounts' => $clients];
         else $settings = ['clients' => $clients];
         $entry = ['tag' => $ib['tag'], 'listen' => '0.0.0.0', 'port' => (int)$ib['port'], 'protocol' => $proto,
-                  'settings' => $settings, 'sniffing' => ['enabled' => false, 'destOverride' => ['http', 'tls']]];
+                  'settings' => $settings, 'sniffing' => ['enabled' => !empty($ib['sniffing']), 'destOverride' => ['http', 'tls', 'quic'], 'routeOnly' => false]];
         if (!in_array($proto, ['shadowsocks', 'socks', 'http'], true)) {
             $net = $ib['network'] ?? 'xhttp'; $sec = $ib['security'] ?? 'none';
             $stream = ['network' => $net, 'security' => $sec];
@@ -144,7 +141,7 @@ function tp_gen_config(array $data, string $certDir): array {
                     'mode' => $ib['mode'] ?? 'packet-up', 'extra' => $extra];
             } elseif ($net === 'ws') $stream['wsSettings'] = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/'];
             elseif ($net === 'tcp') $stream['tcpSettings'] = ['header' => ['type' => 'none']];
-            elseif ($net === 'grpc') $stream['grpcSettings'] = ['serviceName' => ($ib['host'] ?? '') ?: 'grpc'];
+            elseif ($net === 'grpc') $stream['grpcSettings'] = ['serviceName' => ($ib['serviceName'] ?? '') ?: (($ib['host'] ?? '') ?: 'grpc')];
             elseif ($net === 'httpupgrade') $stream['httpupgradeSettings'] = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/'];
             elseif ($net === 'mkcp') $stream['kcpSettings'] = ['header' => ['type' => 'none']];
             if ($sec === 'reality') {
@@ -153,8 +150,13 @@ function tp_gen_config(array $data, string $certDir): array {
                     'serverNames' => [explode(':', $dest)[0]], 'privateKey' => $ib['realityPrivateKey'] ?? '',
                     'shortIds' => [$ib['realityShortId'] ?? '']];
             } elseif ($sec === 'tls') {
-                $stream['tlsSettings'] = ['certificates' => [[
+                $tls = ['certificates' => [[
                     'certificateFile' => "$certDir/{$ib['tag']}.crt", 'keyFile' => "$certDir/{$ib['tag']}.key"]]];
+                if (!empty($ib['alpn'])) $tls['alpn'] = array_values(array_filter(array_map('trim', explode(',', $ib['alpn']))));
+                if (!empty($ib['sni'])) $tls['serverName'] = $ib['sni'];
+                if (!empty($ib['tlsMin'])) $tls['minVersion'] = $ib['tlsMin'];
+                if (!empty($ib['tlsMax'])) $tls['maxVersion'] = $ib['tlsMax'];
+                $stream['tlsSettings'] = $tls;
             }
             $entry['streamSettings'] = $stream;
         }

@@ -139,16 +139,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                 $port = (int)($_POST['port'] ?? 0);
                 $vals = [$tag, $_POST['protocol'] ?? 'vless', $port, $_POST['network'] ?? 'xhttp',
                     $_POST['security'] ?? 'none', trim($_POST['host'] ?? ''), '/' . ltrim(trim($_POST['path'] ?? '/'), '/'),
-                    $_POST['mode'] ?? 'packet-up', trim($_POST['reality_dest'] ?? 'www.microsoft.com:443')];
+                    $_POST['mode'] ?? 'packet-up', trim($_POST['reality_dest'] ?? 'www.microsoft.com:443'),
+                    in_array($_POST['fingerprint'] ?? 'chrome', ['chrome','firefox','safari','ios','android','edge','randomized','none'], true) ? $_POST['fingerprint'] : 'chrome',
+                    in_array($_POST['alpn'] ?? '', ['','h2','http/1.1','h2,http/1.1'], true) ? $_POST['alpn'] : '',
+                    trim($_POST['sni'] ?? ''), trim($_POST['service_name'] ?? ''),
+                    in_array($_POST['flow'] ?? '', ['','xtls-rprx-vision'], true) ? $_POST['flow'] : '',
+                    (int)($_POST['allow_insecure'] ?? 1), (int)($_POST['sniffing'] ?? 0),
+                    in_array($_POST['tls_min'] ?? '', ['','1.2','1.3'], true) ? $_POST['tls_min'] : '',
+                    in_array($_POST['tls_max'] ?? '', ['','1.2','1.3'], true) ? $_POST['tls_max'] : ''];
                 if ($tag === '' || $port < 1 || $port > 65535) { flash('Inbound: nombre o puerto inválido.'); back('inbounds'); }
                 try {
                     if ($act === 'ib_create')
-                        $db->prepare("INSERT INTO inbounds(tag,protocol,port,network,security,host,path,mode,reality_dest) VALUES(?,?,?,?,?,?,?,?,?)")->execute($vals);
+                        $db->prepare("INSERT INTO inbounds(tag,protocol,port,network,security,host,path,mode,reality_dest,fingerprint,alpn,sni,service_name,flow,allow_insecure,sniffing,tls_min,tls_max) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")->execute($vals);
                     else { $vals[] = $id;
-                        $db->prepare("UPDATE inbounds SET tag=?,protocol=?,port=?,network=?,security=?,host=?,path=?,mode=?,reality_dest=? WHERE id=?")->execute($vals); }
-                    // VLESS sin TLS: generar ya el cifrado corto para que el enlace salga completo
-                    $q = $db->prepare("SELECT * FROM inbounds WHERE tag=?"); $q->execute([$tag]);
-                    if ($row = $q->fetch()) tp_ensure_vlessenc($row);
+                        $db->prepare("UPDATE inbounds SET tag=?,protocol=?,port=?,network=?,security=?,host=?,path=?,mode=?,reality_dest=?,fingerprint=?,alpn=?,sni=?,service_name=?,flow=?,allow_insecure=?,sniffing=?,tls_min=?,tls_max=? WHERE id=?")->execute($vals); }
                     tp_sync_queue(); flash('Inbound guardado. Se aplica a Xray en ≤1 min.');
                 } catch (Throwable $e) { flash('No se guardó: nombre repetido o puerto en uso.'); }
                 back('inbounds');
@@ -410,11 +414,20 @@ $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
 <input name="path" placeholder="path" value="/">
 <select name="mode"><option>packet-up</option><option>stream-up</option><option>stream-one</option><option>auto</option></select>
 <input name="reality_dest" placeholder="destino Reality" value="www.microsoft.com:443">
+<label>Fingerprint <select name="fingerprint"><?php foreach (['chrome','firefox','safari','ios','android','edge','randomized','none'] as $f): ?><option><?=$f?></option><?php endforeach; ?></select></label>
+<label>ALPN <select name="alpn"><option value="">automático</option><option>h2</option><option>http/1.1</option><option value="h2,http/1.1">h2 + http/1.1</option></select></label>
+<input name="sni" placeholder="SNI (vacío = host/destino)">
+<input name="service_name" placeholder="serviceName gRPC">
+<label>Flow <select name="flow"><option value="">sin flow / automático</option><option>xtls-rprx-vision</option></select></label>
+<label>allowInsecure <select name="allow_insecure"><option value="1">sí (autofirmado)</option><option value="0">no</option></select></label>
+<label>Sniffing <select name="sniffing"><option value="0">apagado</option><option value="1">encendido</option></select></label>
+<label>TLS mín <select name="tls_min"><option value="">automático</option><option>1.2</option><option>1.3</option></select></label>
+<label>TLS máx <select name="tls_max"><option value="">automático</option><option>1.2</option><option>1.3</option></select></label>
 <button>Crear inbound</button></form></details>
 <table><tr><th>Nombre</th><th>Protocolo</th><th>Puerto</th><th>Red / Seguridad</th><th>Host / Path</th><th>Usuarios</th><th>Estado</th><th>Acciones</th></tr>
 <?php foreach ($ibs as $ib): $n = $db->prepare("SELECT COUNT(*) c FROM users WHERE inbound_id=?"); $n->execute([$ib['id']]); ?>
 <tr><td><b><?=tp_e($ib['tag'])?></b></td><td><?=strtoupper(tp_e($ib['protocol']))?></td><td><?=$ib['port']?></td>
-<td><?=tp_e($ib['network'])?> / <?=tp_e($ib['security'])?></td><td><?=tp_e($ib['host'])?><?=tp_e($ib['path'])?></td>
+<td><?=tp_e($ib['network'])?> / <?=tp_e($ib['security'])?><br><small>fp <?=tp_e($ib['fingerprint']??'chrome')?> · alpn <?=tp_e(($ib['alpn']??'')?:'auto')?></small></td><td><?=tp_e($ib['host'])?><?=tp_e($ib['path'])?></td>
 <td><?=$n->fetch()['c']?></td><td class="<?=$ib['status']==='active'?'on':'off'?>"><?=$ib['status']==='active'?'activo':'desactivado'?></td>
 <td><details><summary>Editar</summary>
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_edit"><input type="hidden" name="id" value="<?=$ib['id']?>">
@@ -425,7 +438,17 @@ $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
 <select name="security"><?php foreach (['none','tls','reality'] as $p): ?><option <?=$ib['security']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
 <input name="host" value="<?=tp_e($ib['host'])?>"><input name="path" value="<?=tp_e($ib['path'])?>">
 <select name="mode"><?php foreach (['packet-up','stream-up','stream-one','auto'] as $p): ?><option <?=$ib['mode']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
-<input name="reality_dest" value="<?=tp_e($ib['reality_dest'])?>"><button>Guardar</button></form></details>
+<input name="reality_dest" value="<?=tp_e($ib['reality_dest'])?>">
+<label>Fingerprint <select name="fingerprint"><?php foreach (['chrome','firefox','safari','ios','android','edge','randomized','none'] as $f): ?><option <?=($ib['fingerprint']??'chrome')===$f?'selected':''?>><?=$f?></option><?php endforeach; ?></select></label>
+<label>ALPN <select name="alpn"><option value="" <?=($ib['alpn']??'')===''?'selected':''?>>automático</option><?php foreach (['h2','http/1.1','h2,http/1.1'] as $a): ?><option value="<?=$a?>" <?=($ib['alpn']??'')===$a?'selected':''?>><?=$a?></option><?php endforeach; ?></select></label>
+<input name="sni" placeholder="SNI" value="<?=tp_e($ib['sni']??'')?>">
+<input name="service_name" placeholder="serviceName gRPC" value="<?=tp_e($ib['service_name']??'')?>">
+<label>Flow <select name="flow"><option value="" <?=($ib['flow']??'')===''?'selected':''?>>sin flow / automático</option><option <?=($ib['flow']??'')==='xtls-rprx-vision'?'selected':''?>>xtls-rprx-vision</option></select></label>
+<label>allowInsecure <select name="allow_insecure"><option value="1" <?=(int)($ib['allow_insecure']??1)===1?'selected':''?>>sí</option><option value="0" <?=(int)($ib['allow_insecure']??1)===0?'selected':''?>>no</option></select></label>
+<label>Sniffing <select name="sniffing"><option value="0" <?=(int)($ib['sniffing']??0)===0?'selected':''?>>apagado</option><option value="1" <?=(int)($ib['sniffing']??0)===1?'selected':''?>>encendido</option></select></label>
+<label>TLS mín <select name="tls_min"><option value="" <?=($ib['tls_min']??'')===''?'selected':''?>>automático</option><?php foreach (['1.2','1.3'] as $a): ?><option <?=($ib['tls_min']??'')===$a?'selected':''?>><?=$a?></option><?php endforeach; ?></select></label>
+<label>TLS máx <select name="tls_max"><option value="" <?=($ib['tls_max']??'')===''?'selected':''?>>automático</option><?php foreach (['1.2','1.3'] as $a): ?><option <?=($ib['tls_max']??'')===$a?'selected':''?>><?=$a?></option><?php endforeach; ?></select></label>
+<button>Guardar</button></form></details>
 <form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_toggle"><input type="hidden" name="id" value="<?=$ib['id']?>"><button class="ghost"><?=$ib['status']==='active'?'Desactivar':'Activar'?></button></form>
 <form class="inline" method="post" onsubmit="return confirm('¿Borrar inbound? Sus usuarios quedan sin inbound.')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_delete"><input type="hidden" name="id" value="<?=$ib['id']?>"><button>Borrar</button></form>
 </td></tr><?php endforeach; ?></table>

@@ -29,11 +29,9 @@ function tp_db(): PDO {
     $pdo->exec("CREATE TABLE IF NOT EXISTS api_tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE NOT NULL, description TEXT DEFAULT '', allowed_ips TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS blocked_ips(id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT UNIQUE NOT NULL, note TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS ip_adapters(id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT DEFAULT '', ip TEXT DEFAULT '', status TEXT DEFAULT 'active', note TEXT DEFAULT '')");
-    $pdo->exec("CREATE TABLE IF NOT EXISTS inbounds(id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE NOT NULL, protocol TEXT NOT NULL DEFAULT 'vless', port INTEGER NOT NULL, network TEXT DEFAULT 'xhttp', security TEXT DEFAULT 'none', host TEXT DEFAULT '', path TEXT DEFAULT '/', mode TEXT DEFAULT 'packet-up', padding TEXT DEFAULT '', method TEXT DEFAULT '2022-blake3-aes-128-gcm', server_password TEXT DEFAULT '', reality_dest TEXT DEFAULT 'www.microsoft.com:443', reality_private TEXT DEFAULT '', reality_public TEXT DEFAULT '', reality_short TEXT DEFAULT '', vless_decryption TEXT DEFAULT '', vless_encryption TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-    $icols = [];
-    foreach ($pdo->query("PRAGMA table_info(inbounds)") as $c) $icols[$c['name']] = true;
-    foreach (['vless_decryption', 'vless_encryption'] as $name)
-        if (!isset($icols[$name])) $pdo->exec("ALTER TABLE inbounds ADD COLUMN $name TEXT DEFAULT ''");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS inbounds(id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE NOT NULL, protocol TEXT NOT NULL DEFAULT 'vless', port INTEGER NOT NULL, network TEXT DEFAULT 'xhttp', security TEXT DEFAULT 'none', host TEXT DEFAULT '', path TEXT DEFAULT '/', mode TEXT DEFAULT 'packet-up', padding TEXT DEFAULT '', method TEXT DEFAULT '2022-blake3-aes-128-gcm', server_password TEXT DEFAULT '', reality_dest TEXT DEFAULT 'www.microsoft.com:443', reality_private TEXT DEFAULT '', reality_public TEXT DEFAULT '', reality_short TEXT DEFAULT '', fingerprint TEXT DEFAULT 'chrome', alpn TEXT DEFAULT '', sni TEXT DEFAULT '', service_name TEXT DEFAULT '', flow TEXT DEFAULT '', allow_insecure INTEGER DEFAULT 1, sniffing INTEGER DEFAULT 0, tls_min TEXT DEFAULT '', tls_max TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    $icols=[]; foreach ($pdo->query("PRAGMA table_info(inbounds)") as $c) $icols[$c['name']]=true;
+    foreach (['fingerprint'=>"TEXT DEFAULT 'chrome'",'alpn'=>"TEXT DEFAULT ''",'sni'=>"TEXT DEFAULT ''",'service_name'=>"TEXT DEFAULT ''",'flow'=>"TEXT DEFAULT ''",'allow_insecure'=>"INTEGER DEFAULT 1",'sniffing'=>"INTEGER DEFAULT 0",'tls_min'=>"TEXT DEFAULT ''",'tls_max'=>"TEXT DEFAULT ''"] as $n=>$d) if(!isset($icols[$n])) $pdo->exec("ALTER TABLE inbounds ADD COLUMN $n $d");
     if (!isset($cols['inbound_id'])) $pdo->exec("ALTER TABLE users ADD COLUMN inbound_id INTEGER DEFAULT 0");
     if (!isset($cols['last_bytes'])) $pdo->exec("ALTER TABLE users ADD COLUMN last_bytes INTEGER DEFAULT 0");
     $pdo->exec("CREATE TABLE IF NOT EXISTS action_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, param TEXT DEFAULT '', done INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
@@ -109,49 +107,33 @@ function tp_queue(string $action, string $param = ''): void {
 }
 
 function tp_sync_queue(): void { tp_queue('sync_xray'); } // lo aplica apply-xray.php (cron root ≤1 min)
-// Par X25519 corto (74 caracteres) para VLESS sin TLS, igual que el script:
-// sin él, el VLESS sin TLS conecta pero no da internet en las apps nuevas.
-// Devuelve [decryption, encryption] o null si el binario no soporta vlessenc.
-function tp_vlessenc_pair(): ?array {
-    $bin = getenv('TP_XRAY_BIN') ?: (trim((string)@shell_exec('command -v xray 2>/dev/null')) ?: '/usr/local/bin/xray');
-    $out = (string)@shell_exec(escapeshellarg($bin) . ' vlessenc 2>/dev/null');
-    if (preg_match('/"decryption":\s*"([^"]+)"\s*\n\s*"encryption":\s*"([^"]+)"/', $out, $m))
-        return [$m[1], $m[2]]; // primer par = X25519 corto; el ML-KEM-768 es el largo
-    return null;
-}
-// Genera y guarda el par si el inbound es VLESS sin TLS y aún no lo tiene.
-function tp_ensure_vlessenc(array $ib): array {
-    if (($ib['protocol'] ?? '') === 'vless' && ($ib['security'] ?? '') === 'none'
-        && empty($ib['vless_decryption']) && ($pair = tp_vlessenc_pair())) {
-        tp_db()->prepare("UPDATE inbounds SET vless_decryption=?, vless_encryption=? WHERE id=?")
-            ->execute([$pair[0], $pair[1], $ib['id']]);
-        $ib['vless_decryption'] = $pair[0]; $ib['vless_encryption'] = $pair[1];
-    }
-    return $ib;
-}
 function tp_inbounds(): array { return tp_db()->query("SELECT * FROM inbounds ORDER BY id")->fetchAll(); }
 function tp_user_link(array $u, ?array $ib, string $addr): string {
     if (!$ib) return ($u['protocol'] ?? 'vless') . '://' . $u['uuid'] . '@' . $addr . ':' . ($u['port'] ?: 443) . '#' . $u['username'];
     $proto = $ib['protocol']; $net = $ib['network']; $sec = $ib['security'];
-    $host = $ib['host']; $path = $ib['path'] ?: '/'; $name = rawurlencode($u['username']);
+    $host = $ib['host']; $path = $net === 'grpc' ? (($ib['service_name'] ?? '') ?: 'grpc') : ($ib['path'] ?: '/'); $name = rawurlencode($u['username']);
     if ($proto === 'vmess') {
         $v = ['v'=>'2','ps'=>$u['username'],'add'=>$addr,'port'=>(string)$ib['port'],'id'=>$u['uuid'],'aid'=>'0',
               'scy'=>'auto','net'=>$net,'type'=>'none','host'=>$host,'path'=>$path,
-              'tls'=>$sec==='tls'?'tls':'','sni'=>$sec==='tls'?$addr:'','fp'=>$sec==='tls'?'chrome':'',
-              'allowInsecure'=>$sec==='tls'?'1':''];
+              'tls'=>$sec==='tls'?'tls':'','sni'=>$sec==='tls'?($ib['sni']?:$addr):'','fp'=>$sec==='tls'?(($ib['fingerprint']??'chrome')==='none'?'':($ib['fingerprint']??'chrome')):'',
+              'alpn'=>$sec==='tls'?($ib['alpn']??''):'','allowInsecure'=>$sec==='tls'?(string)(int)($ib['allow_insecure']??1):''];
         return 'vmess://' . base64_encode(json_encode($v));
     }
     if ($proto === 'shadowsocks') {
         $ui = rtrim(strtr(base64_encode(($ib['method'] ?: '2022-blake3-aes-128-gcm') . ':' . $ib['server_password'] . ':' . $u['uuid']), '+/', '-_'), '=');
         return "ss://$ui@$addr:{$ib['port']}#$name";
     }
-    $enc = ($proto === 'vless' && $sec === 'none' && !empty($ib['vless_encryption']))
-        ? $ib['vless_encryption'] : 'none';
-    $q = ($proto === 'vless' ? "encryption=$enc&" : '') . "type=$net&host=" . urlencode($host) . '&path=' . urlencode($path);
+    $q = ($proto === 'vless' ? 'encryption=none&' : '') . "type=$net&host=" . urlencode($host) . '&path=' . urlencode($path);
+    $fp = $ib['fingerprint'] ?? 'chrome'; $alpn = $ib['alpn'] ?? '';
     if ($sec === 'reality') {
-        $sni = explode(':', $ib['reality_dest'] ?: 'www.microsoft.com:443')[0];
-        $q .= "&security=reality&sni=$sni&fp=chrome&pbk={$ib['reality_public']}&sid={$ib['reality_short']}";
-        if ($proto === 'vless' && $net === 'tcp') $q .= '&flow=xtls-rprx-vision';
-    } elseif ($sec === 'tls') $q .= "&security=tls&sni=$addr&fp=chrome&allowInsecure=1";
+        $sni = ($ib['sni'] ?? '') ?: explode(':', $ib['reality_dest'] ?: 'www.microsoft.com:443')[0];
+        $q .= "&security=reality&sni=" . urlencode($sni) . ($fp !== 'none' && $fp !== '' ? "&fp=$fp" : '') . "&pbk={$ib['reality_public']}&sid={$ib['reality_short']}";
+        $flow = ($ib['flow'] ?? '') ?: (($proto === 'vless' && $net === 'tcp') ? 'xtls-rprx-vision' : '');
+        if ($flow !== '') $q .= '&flow=' . urlencode($flow);
+    } elseif ($sec === 'tls') {
+        $q .= "&security=tls&sni=" . urlencode(($ib['sni'] ?? '') ?: $addr) . ($fp !== 'none' && $fp !== '' ? "&fp=$fp" : '') . '&allowInsecure=' . (int)($ib['allow_insecure'] ?? 1);
+        if ($alpn !== '') $q .= '&alpn=' . urlencode($alpn);
+        $flow = $ib['flow'] ?? ''; if ($flow !== '') $q .= '&flow=' . urlencode($flow);
+    }
     return "$proto://{$u['uuid']}@$addr:{$ib['port']}?$q#$name";
 }
