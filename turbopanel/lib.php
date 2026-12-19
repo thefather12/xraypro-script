@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v2 — panel propio para XRAYPRO / TURBO-VPN. Sin ionCube, sin licencia, sin llamadas externas.
+// TURBO PANEL v3 — panel propio para XRAYPRO / TURBO-VPN. Sin ionCube, sin licencia, sin llamadas externas.
 declare(strict_types=1);
 
 function tp_db(): PDO {
@@ -29,6 +29,9 @@ function tp_db(): PDO {
     $pdo->exec("CREATE TABLE IF NOT EXISTS api_tokens(id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE NOT NULL, description TEXT DEFAULT '', allowed_ips TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS blocked_ips(id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT UNIQUE NOT NULL, note TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS ip_adapters(id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT DEFAULT '', ip TEXT DEFAULT '', status TEXT DEFAULT 'active', note TEXT DEFAULT '')");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS inbounds(id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE NOT NULL, protocol TEXT NOT NULL DEFAULT 'vless', port INTEGER NOT NULL, network TEXT DEFAULT 'xhttp', security TEXT DEFAULT 'none', host TEXT DEFAULT '', path TEXT DEFAULT '/', mode TEXT DEFAULT 'packet-up', padding TEXT DEFAULT '', method TEXT DEFAULT '2022-blake3-aes-128-gcm', server_password TEXT DEFAULT '', reality_dest TEXT DEFAULT 'www.microsoft.com:443', reality_private TEXT DEFAULT '', reality_public TEXT DEFAULT '', reality_short TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    if (!isset($cols['inbound_id'])) $pdo->exec("ALTER TABLE users ADD COLUMN inbound_id INTEGER DEFAULT 0");
+    if (!isset($cols['last_bytes'])) $pdo->exec("ALTER TABLE users ADD COLUMN last_bytes INTEGER DEFAULT 0");
     $pdo->exec("CREATE TABLE IF NOT EXISTS action_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, param TEXT DEFAULT '', done INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     return $pdo;
 }
@@ -99,4 +102,30 @@ function tp_online_ssh(): array {
 }
 function tp_queue(string $action, string $param = ''): void {
     tp_db()->prepare("INSERT INTO action_queue(action,param) VALUES(?,?)")->execute([$action, $param]);
+}
+
+function tp_sync_queue(): void { tp_queue('sync_xray'); } // lo aplica apply-xray.php (cron root ≤1 min)
+function tp_inbounds(): array { return tp_db()->query("SELECT * FROM inbounds ORDER BY id")->fetchAll(); }
+function tp_user_link(array $u, ?array $ib, string $addr): string {
+    if (!$ib) return ($u['protocol'] ?? 'vless') . '://' . $u['uuid'] . '@' . $addr . ':' . ($u['port'] ?: 443) . '#' . $u['username'];
+    $proto = $ib['protocol']; $net = $ib['network']; $sec = $ib['security'];
+    $host = $ib['host']; $path = $ib['path'] ?: '/'; $name = rawurlencode($u['username']);
+    if ($proto === 'vmess') {
+        $v = ['v'=>'2','ps'=>$u['username'],'add'=>$addr,'port'=>(string)$ib['port'],'id'=>$u['uuid'],'aid'=>'0',
+              'scy'=>'auto','net'=>$net,'type'=>'none','host'=>$host,'path'=>$path,
+              'tls'=>$sec==='tls'?'tls':'','sni'=>$sec==='tls'?$addr:'','fp'=>$sec==='tls'?'chrome':'',
+              'allowInsecure'=>$sec==='tls'?'1':''];
+        return 'vmess://' . base64_encode(json_encode($v));
+    }
+    if ($proto === 'shadowsocks') {
+        $ui = rtrim(strtr(base64_encode(($ib['method'] ?: '2022-blake3-aes-128-gcm') . ':' . $ib['server_password'] . ':' . $u['uuid']), '+/', '-_'), '=');
+        return "ss://$ui@$addr:{$ib['port']}#$name";
+    }
+    $q = ($proto === 'vless' ? 'encryption=none&' : '') . "type=$net&host=" . urlencode($host) . '&path=' . urlencode($path);
+    if ($sec === 'reality') {
+        $sni = explode(':', $ib['reality_dest'] ?: 'www.microsoft.com:443')[0];
+        $q .= "&security=reality&sni=$sni&fp=chrome&pbk={$ib['reality_public']}&sid={$ib['reality_short']}";
+        if ($proto === 'vless' && $net === 'tcp') $q .= '&flow=xtls-rprx-vision';
+    } elseif ($sec === 'tls') $q .= "&security=tls&sni=$addr&fp=chrome&allowInsecure=1";
+    return "$proto://{$u['uuid']}@$addr:{$ib['port']}?$q#$name";
 }

@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.44"
+XRAYPRO_VERSION="5.45"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -2725,7 +2725,7 @@ TP_CONF="/etc/nginx/sites-available/turbopanel"
 TP_LINK="/etc/nginx/sites-enabled/turbopanel"
 TP_STATE="$BASE_DIR/turbopanel.env"
 TP_SRC="$BASE_DIR/turbopanel-src"
-TP_FILES="index.php lib.php checkuser.php apply-ssh.php install.sh"
+TP_FILES="index.php lib.php checkuser.php apply-ssh.php apply-xray.php install.sh"
 
 turbo_instalado() { [[ -f "$TP_DIR/index.php" && -f "$TP_DIR/lib.php" ]]; }
 
@@ -3034,7 +3034,7 @@ turbo_install() {
         cp "$TP_DIR/data/turbopanel.sqlite" "$bk" && ok "Respaldo de la BD: $bk"
     fi
     mkdir -p "$TP_DIR/data"
-    for f in index.php lib.php checkuser.php apply-ssh.php; do
+    for f in index.php lib.php checkuser.php apply-ssh.php apply-xray.php; do
         cp "$TP_SRC/$f" "$TP_DIR/$f" || { err "No pude copiar $f a $TP_DIR."; return; }
     done
     # Permisos correctos desde la instalación (la causa del 500 en XPanel):
@@ -3058,7 +3058,8 @@ turbo_install() {
     fi
     # Cron SSH: el panel web no tiene sudo; root aplica usuarios cada 5 min.
     local phpbin; phpbin="$(command -v php || echo /usr/bin/php)"
-    echo "*/5 * * * * root $phpbin $TP_DIR/apply-ssh.php >/dev/null 2>&1" > /etc/cron.d/turbopanel
+    { echo "*/5 * * * * root $phpbin $TP_DIR/apply-ssh.php >/dev/null 2>&1"
+      echo "* * * * * root $phpbin $TP_DIR/apply-xray.php >/dev/null 2>&1"; } > /etc/cron.d/turbopanel
     chmod 644 /etc/cron.d/turbopanel
     turbo_checkuser_install
     ssh_fw_open "$puerto" tcp

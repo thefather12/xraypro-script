@@ -1,9 +1,9 @@
 #!/bin/bash
 # TURBO PANEL — instalador propio para XRAYPRO (Ubuntu/Debian, root)
-# Uso: bash install.sh [puerto]   (defecto 8989)
+# Uso: bash install.sh [puerto]   (defecto 8081)
 # No toca el bloque nginx por defecto, no mata Docker, no pide licencia, sin ionCube.
 set -e
-PORT="${1:-8989}"
+PORT="${1:-8081}"
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST=/var/www/turbopanel
 [ "$(id -u)" = 0 ] || { echo "Ejecuta como root"; exit 1; }
@@ -12,19 +12,11 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y nginx php-fpm php-sqlite3 curl sqlite3 cron
 PHPV=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
-# pdo_sqlite debe ser de ESTA versión (el metapaquete genérico puede no cubrirla)
-apt-get install -y "php${PHPV}-sqlite3" || true
-if command -v phpenmod >/dev/null; then
-  phpenmod -v "$PHPV" -s fpm pdo_sqlite sqlite3 || true
-  phpenmod -v "$PHPV" -s cli pdo_sqlite sqlite3 || true
-fi
-php -r 'exit((extension_loaded("pdo_sqlite") && in_array("sqlite", PDO::getAvailableDrivers(), true)) ? 0 : 1);'   || { echo "ERROR: pdo_sqlite no carga en PHP ${PHPV}; instala php${PHPV}-sqlite3"; exit 1; }
 SOCK="/run/php/php${PHPV}-fpm.sock"
 systemctl enable --now "php${PHPV}-fpm" nginx cron
-systemctl restart "php${PHPV}-fpm" || true
 
 mkdir -p "$DEST/data"
-cp "$SRC/index.php" "$SRC/lib.php" "$SRC/checkuser.php" "$SRC/apply-ssh.php" "$DEST/"
+cp "$SRC/index.php" "$SRC/lib.php" "$SRC/checkuser.php" "$SRC/apply-ssh.php" "$SRC/apply-xray.php" "$DEST/"
 # Permisos correctos DESDE la instalación (la causa del 500 en XPanel)
 chown -R www-data:www-data "$DEST"
 chmod 775 "$DEST/data"; chmod 644 "$DEST"/*.php
@@ -49,7 +41,7 @@ server {
         include snippets/fastcgi-php.conf;
         fastcgi_pass unix:${SOCK};
     }
-    location ~ /(data|apply-ssh\.php) { deny all; }
+    location ~ /(data|apply-ssh\.php|apply-xray\.php) { deny all; }
 }
 EOF
 ln -sf /etc/nginx/sites-available/turbopanel /etc/nginx/sites-enabled/turbopanel
@@ -71,7 +63,8 @@ systemctl daemon-reload
 systemctl enable --now turbopanel-checkuser || echo "AVISO: puerto 89 ocupado (¿CheckUser del script?) — el panel igual funciona; decide cuál dejas."
 
 # Aplicar usuarios SSH cada 5 min como root (el panel web no tiene sudo)
-echo "*/5 * * * * root /usr/bin/php ${DEST}/apply-ssh.php >/dev/null 2>&1" > /etc/cron.d/turbopanel
+{ echo "*/5 * * * * root /usr/bin/php ${DEST}/apply-ssh.php >/dev/null 2>&1"
+  echo "* * * * * root /usr/bin/php ${DEST}/apply-xray.php >/dev/null 2>&1"; } > /etc/cron.d/turbopanel
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then ufw allow "${PORT}/tcp"; ufw allow 89/tcp; fi
 

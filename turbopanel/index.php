@@ -79,27 +79,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                     $pass = $_POST['password'] ?? '';
                     if ($pass === '') $pass = substr(bin2hex(random_bytes(6)), 0, (int)($_POST['pass_len'] ?? 8));
                     try {
-                        $db->prepare("INSERT INTO users(kind,username,password,uuid,end_date,gb_limit,email,phone,description,limit_conn,protocol,port,start_on_connect,valid_days) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                        $db->prepare("INSERT INTO users(kind,username,password,uuid,end_date,gb_limit,email,phone,description,limit_conn,protocol,port,start_on_connect,valid_days,inbound_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
                            ->execute([$kind, $name, $kind === 'ssh' ? $pass : '', $kind === 'uuid' ? tp_uuid() : '', $end,
                                max(0,(int)($_POST['gb'] ?? 0)), trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''),
                                trim($_POST['description'] ?? ''), max(1,(int)($_POST['limit_conn'] ?? 1)),
-                               $_POST['protocol'] ?? 'vless', (int)($_POST['port'] ?? 0), $startOn, $days]);
+                               $_POST['protocol'] ?? 'vless', (int)($_POST['port'] ?? 0), $startOn, $days, (int)($_POST['inbound_id'] ?? 0)]);
                         $made++;
                     } catch (Throwable $e) {}
                 }
-                flash($made ? "Creados: $made usuario(s)." : 'No se creó ninguno (nombre inválido o repetido).');
+                if ($kind==='uuid') tp_sync_queue(); flash($made ? "Creados: $made usuario(s). Se aplica a Xray en ≤1 min." : 'No se creó ninguno (nombre inválido o repetido).');
                 back($kind === 'uuid' ? 'singbox' : 'users');
             }
             case 'edit': {
                 $st = $db->prepare("SELECT * FROM users WHERE id=?"); $st->execute([$id]); $u = $st->fetch();
                 if ($u) {
                     $pass = ($_POST['password'] ?? '') !== '' ? $_POST['password'] : $u['password'];
-                    $db->prepare("UPDATE users SET password=?,email=?,phone=?,description=?,limit_conn=?,gb_limit=?,end_date=?,protocol=?,port=?,status=? WHERE id=?")
+                    $db->prepare("UPDATE users SET password=?,email=?,phone=?,description=?,limit_conn=?,gb_limit=?,end_date=?,protocol=?,port=?,status=?,inbound_id=? WHERE id=?")
                        ->execute([$pass, trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''), trim($_POST['description'] ?? ''),
                            max(1,(int)($_POST['limit_conn'] ?? 1)), max(0,(int)($_POST['gb'] ?? 0)), $_POST['end_date'] ?? '',
                            $_POST['protocol'] ?? $u['protocol'], (int)($_POST['port'] ?? 0),
-                           ($_POST['status'] ?? 'active') === 'active' ? 'active' : 'disabled', $id]);
-                    flash('Usuario actualizado.');
+                           ($_POST['status'] ?? 'active') === 'active' ? 'active' : 'disabled', (int)($_POST['inbound_id'] ?? $u['inbound_id'] ?? 0), $id]);
+                    flash('Usuario actualizado. Se aplica a Xray en ≤1 min.'); tp_sync_queue();
                 }
                 back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
             }
@@ -114,10 +114,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                        ->execute([date('Y-m-d', strtotime("$base +$days days")), $uid]);
                     if (!empty($_POST['reset_traffic'])) $db->prepare("UPDATE users SET traffic_used=0 WHERE id=?")->execute([$uid]);
                 }
-                flash('Renovado(s) +' . $days . ' días.');
+                flash('Renovado(s) +' . $days . ' días.'); tp_sync_queue();
                 back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
             }
             case 'toggle':
+                tp_sync_queue();
                 $db->prepare("UPDATE users SET status=CASE status WHEN 'active' THEN 'disabled' ELSE 'active' END WHERE id=?")->execute([$id]);
                 back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
             case 'reset_traffic':
@@ -127,12 +128,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                 if ($act === 'delete') $db->prepare("DELETE FROM users WHERE id=?")->execute([$id]);
                 elseif ($act === 'delete_all') $db->prepare("DELETE FROM users WHERE kind=?")->execute([($_POST['kind'] ?? 'ssh') === 'uuid' ? 'uuid' : 'ssh']);
                 else foreach (array_map('intval', $_POST['ids'] ?? []) as $uid) $db->prepare("DELETE FROM users WHERE id=?")->execute([$uid]);
-                flash('Borrado(s).');
+                flash('Borrado(s).'); tp_sync_queue();
                 back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
             }
             case 'newuuid':
                 $db->prepare("UPDATE users SET uuid=? WHERE id=? AND kind='uuid'")->execute([tp_uuid(), $id]);
-                flash('Nuevo UUID generado.'); back('singbox');
+                flash('Nuevo UUID generado.'); tp_sync_queue(); back('singbox');
+            case 'ib_create': case 'ib_edit': {
+                $tag = preg_replace('/[^A-Za-z0-9_-]/', '-', trim($_POST['tag'] ?? ''));
+                $port = (int)($_POST['port'] ?? 0);
+                $vals = [$tag, $_POST['protocol'] ?? 'vless', $port, $_POST['network'] ?? 'xhttp',
+                    $_POST['security'] ?? 'none', trim($_POST['host'] ?? ''), '/' . ltrim(trim($_POST['path'] ?? '/'), '/'),
+                    $_POST['mode'] ?? 'packet-up', trim($_POST['reality_dest'] ?? 'www.microsoft.com:443')];
+                if ($tag === '' || $port < 1 || $port > 65535) { flash('Inbound: nombre o puerto inválido.'); back('inbounds'); }
+                try {
+                    if ($act === 'ib_create')
+                        $db->prepare("INSERT INTO inbounds(tag,protocol,port,network,security,host,path,mode,reality_dest) VALUES(?,?,?,?,?,?,?,?,?)")->execute($vals);
+                    else { $vals[] = $id;
+                        $db->prepare("UPDATE inbounds SET tag=?,protocol=?,port=?,network=?,security=?,host=?,path=?,mode=?,reality_dest=? WHERE id=?")->execute($vals); }
+                    tp_sync_queue(); flash('Inbound guardado. Se aplica a Xray en ≤1 min.');
+                } catch (Throwable $e) { flash('No se guardó: nombre repetido o puerto en uso.'); }
+                back('inbounds');
+            }
+            case 'ib_toggle':
+                $db->prepare("UPDATE inbounds SET status=CASE status WHEN 'active' THEN 'disabled' ELSE 'active' END WHERE id=?")->execute([$id]);
+                tp_sync_queue(); back('inbounds');
+            case 'ib_delete':
+                $db->prepare("UPDATE users SET inbound_id=0 WHERE inbound_id=?")->execute([$id]);
+                $db->prepare("DELETE FROM inbounds WHERE id=?")->execute([$id]);
+                tp_sync_queue(); flash('Inbound borrado. Se aplica a Xray en ≤1 min.'); back('inbounds');
             case 'kill_user': tp_queue('kill_user', preg_replace('/[^a-z0-9_-]/', '', strtolower($_POST['username'] ?? '')));
                 flash('Desconexión encolada (cron de root ≤5 min).'); back('online');
             case 'kill_pid': tp_queue('kill_pid', (string)(int)($_POST['pid'] ?? 0));
@@ -257,7 +281,7 @@ form.inline{display:inline}code{color:#ffd97a}.tabs a{display:inline-block;paddi
 <input name="username" placeholder="Usuario" required style="width:100%"><input name="password" type="password" placeholder="Contraseña" required style="width:100%"><button style="width:100%">Entrar</button></form>
 <?php endif; ?></div>
 <?php else:
-$menu = ['dashboard'=>'📊 Panel','users'=>'👤 Usuarios SSH','singbox'=>'🧩 Usuarios sing-box / V2Ray','online'=>'🟢 En línea','filtering'=>'🛡️ Estado de filtrado','managers'=>'👑 Administradores','settings'=>'⚙️ Ajustes','documents'=>'📄 Documentos'];
+$menu = ['dashboard'=>'📊 Panel','users'=>'👤 Usuarios SSH','singbox'=>'🧩 Usuarios sing-box / V2Ray','inbounds'=>'🔌 Inbounds','online'=>'🟢 En línea','filtering'=>'🛡️ Estado de filtrado','managers'=>'👑 Administradores','settings'=>'⚙️ Ajustes','documents'=>'📄 Documentos'];
 ?>
 <div class="layout"><aside class="side"><div class="logo">⚡ TURBO PANEL</div><p style="color:#8fa3bd"><?=tp_e($_SESSION['admin'])?></p>
 <?php foreach ($menu as $k=>$label): ?><a class="<?=$page===$k?'on':''?>" href="/?page=<?=$k?>"><?=$label?></a><?php endforeach; ?>
@@ -309,7 +333,8 @@ $host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
 <input name="username" placeholder="usuario" required>
 <?php if ($kind==='ssh'): ?><input name="password" placeholder="contraseña"><?php else: ?>
 <select name="protocol"><?php foreach (['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC','hysteria2'=>'Hysteria2'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
-<input name="port" type="number" placeholder="puerto"><?php endif; ?>
+<input name="port" type="number" placeholder="puerto">
+<select name="inbound_id"><option value="0">— sin inbound —</option><?php foreach (tp_inbounds() as $ib): ?><option value="<?=$ib['id']?>"><?=tp_e($ib['tag'])?> <?=strtoupper(tp_e($ib['protocol']))?> :<?=$ib['port']?></option><?php endforeach; ?></select><?php endif; ?>
 <input name="email" placeholder="correo"><input name="phone" placeholder="teléfono">
 <input name="limit_conn" type="number" value="1" min="1" title="conexiones simultáneas">
 <input name="days" type="number" value="30" min="0" title="días">
@@ -335,7 +360,8 @@ $host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
 <button name="action" value="delete_all" onclick="return confirm('¿Borrar TODOS estos usuarios?')">Borrar todos</button>
 <table><tr><th></th><th>Cliente / Usuario</th><th><?=$kind==='uuid'?'Protocolo / UUID':'Contraseña'?></th><th>Tráfico</th><th>Límite</th><th>Contacto</th><th>Días</th><th>Registro</th><th>Vence</th><th>Estado</th><th>Acciones</th></tr>
 <?php foreach ($users as $u): $d = tp_days_left($u['end_date'] ?: null, 'active'); $state = tp_user_state($u);
-$link = $kind==='uuid' ? ($u['protocol'] . '://' . $u['uuid'] . '@' . $host . ':' . ($u['port'] ?: 443) . '#' . $u['username'])
+$ibRow = null; if (!empty($u['inbound_id'])) { $q2 = $db->prepare("SELECT * FROM inbounds WHERE id=?"); $q2->execute([$u['inbound_id']]); $ibRow = $q2->fetch() ?: null; }
+$link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
                        : ('ssh://' . $u['username'] . '@' . $host . ':' . tp_setting('ssh_port','22')); ?>
 <tr><td><input type="checkbox" name="ids[]" value="<?=$u['id']?>"></td>
 <td><b><?=tp_e($u['username'])?></b><br><small><?=tp_e($u['description'])?></small></td>
@@ -367,6 +393,40 @@ $link = $kind==='uuid' ? ($u['protocol'] . '://' . $u['uuid'] . '@' . $host . ':
 <?php if ($kind==='uuid'): ?><form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="newuuid"><input type="hidden" name="id" value="<?=$u['id']?>"><button class="ghost">Nuevo UUID</button></form><?php endif; ?>
 <form class="inline" method="post" onsubmit="return confirm('¿Borrar usuario?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button>Borrar</button></form>
 </td></tr><?php endforeach; ?></table></div></form>
+
+<?php elseif ($page === 'inbounds'): $ibs = tp_inbounds(); $addr = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor'); $addr = explode(':', $addr)[0]; ?>
+<div class="card"><p>Estado de sincronización con Xray: <b><?=tp_e(tp_setting('xray_sync','pendiente: el cron de root aplica en ≤1 min'))?></b></p>
+<details open><summary>➕ Nuevo inbound</summary>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_create">
+<input name="tag" placeholder="nombre (ej. CLR-SV)" required>
+<select name="protocol"><?php foreach (['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
+<input name="port" type="number" placeholder="puerto" required>
+<select name="network"><?php foreach (['xhttp'=>'XHTTP','ws'=>'WS','tcp'=>'TCP','grpc'=>'gRPC','httpupgrade'=>'HTTPUpgrade'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
+<select name="security"><option value="none">Sin TLS</option><option value="tls">TLS (autofirmado)</option><option value="reality">Reality</option></select>
+<input name="host" placeholder="host / dominio">
+<input name="path" placeholder="path" value="/">
+<select name="mode"><option>packet-up</option><option>stream-up</option><option>stream-one</option><option>auto</option></select>
+<input name="reality_dest" placeholder="destino Reality" value="www.microsoft.com:443">
+<button>Crear inbound</button></form></details>
+<table><tr><th>Nombre</th><th>Protocolo</th><th>Puerto</th><th>Red / Seguridad</th><th>Host / Path</th><th>Usuarios</th><th>Estado</th><th>Acciones</th></tr>
+<?php foreach ($ibs as $ib): $n = $db->prepare("SELECT COUNT(*) c FROM users WHERE inbound_id=?"); $n->execute([$ib['id']]); ?>
+<tr><td><b><?=tp_e($ib['tag'])?></b></td><td><?=strtoupper(tp_e($ib['protocol']))?></td><td><?=$ib['port']?></td>
+<td><?=tp_e($ib['network'])?> / <?=tp_e($ib['security'])?></td><td><?=tp_e($ib['host'])?><?=tp_e($ib['path'])?></td>
+<td><?=$n->fetch()['c']?></td><td class="<?=$ib['status']==='active'?'on':'off'?>"><?=$ib['status']==='active'?'activo':'desactivado'?></td>
+<td><details><summary>Editar</summary>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_edit"><input type="hidden" name="id" value="<?=$ib['id']?>">
+<input name="tag" value="<?=tp_e($ib['tag'])?>">
+<select name="protocol"><?php foreach (['vless','vmess','trojan','shadowsocks'] as $p): ?><option <?=$ib['protocol']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
+<input name="port" type="number" value="<?=$ib['port']?>">
+<select name="network"><?php foreach (['xhttp','ws','tcp','grpc','httpupgrade'] as $p): ?><option <?=$ib['network']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
+<select name="security"><?php foreach (['none','tls','reality'] as $p): ?><option <?=$ib['security']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
+<input name="host" value="<?=tp_e($ib['host'])?>"><input name="path" value="<?=tp_e($ib['path'])?>">
+<select name="mode"><?php foreach (['packet-up','stream-up','stream-one','auto'] as $p): ?><option <?=$ib['mode']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
+<input name="reality_dest" value="<?=tp_e($ib['reality_dest'])?>"><button>Guardar</button></form></details>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_toggle"><input type="hidden" name="id" value="<?=$ib['id']?>"><button class="ghost"><?=$ib['status']==='active'?'Desactivar':'Activar'?></button></form>
+<form class="inline" method="post" onsubmit="return confirm('¿Borrar inbound? Sus usuarios quedan sin inbound.')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ib_delete"><input type="hidden" name="id" value="<?=$ib['id']?>"><button>Borrar</button></form>
+</td></tr><?php endforeach; ?></table>
+<p><small>Los usuarios se asignan a un inbound en Usuarios sing-box / V2Ray. El enlace de cada usuario sale listo para pegar en el Gen (Convertir enlace) o en TURBO-VPN. Vencidos y tráfico agotado se cortan solos al sincronizar.</small></p></div>
 
 <?php elseif ($page === 'online'): $online = tp_online_ssh(); ?>
 <div class="card"><h3>Usuarios en línea (SSH)</h3>
