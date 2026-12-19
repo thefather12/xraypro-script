@@ -1,123 +1,529 @@
 <?php
+// TURBO PANEL v2 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
 require __DIR__ . '/lib.php';
 session_start();
 $db = tp_db();
 $uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+$page = $_GET['page'] ?? 'dashboard';
+$sub = $_GET['sub'] ?? 'general';
 
-// CheckUser también dentro del panel (además del puerto 89)
 if ($uri === '/checkuser' || isset($_GET['uuid'])) {
     header('Content-Type: application/json');
     echo json_encode(tp_checkuser($_GET['uuid'] ?? '')); exit;
 }
+// API con token (equivalente a /api/{token}/... de XPanel)
+if (preg_match('#^/api/([A-Za-z0-9_-]+)/(listuser|online|backup)(?:/(active|deactive|expired|all))?$#', $uri, $m)) {
+    header('Content-Type: application/json');
+    $st = $db->prepare("SELECT * FROM api_tokens WHERE token=?"); $st->execute([$m[1]]);
+    $tok = $st->fetch();
+    if (!$tok) { http_response_code(401); echo json_encode(['error'=>'token inválido']); exit; }
+    if ($tok['allowed_ips'] && !in_array($_SERVER['REMOTE_ADDR'] ?? '', array_map('trim', explode(',', $tok['allowed_ips'])), true)) {
+        http_response_code(403); echo json_encode(['error'=>'IP no permitida']); exit;
+    }
+    if ($m[2] === 'online') { echo json_encode(['online'=>tp_online_ssh()]); exit; }
+    if ($m[2] === 'backup') { echo json_encode(['ok'=>true,'nota'=>'Usa Ajustes > Respaldo para descargar el respaldo']); exit; }
+    $rows = $db->query("SELECT username,kind,protocol,end_date,gb_limit,traffic_used,status,email,phone,limit_conn FROM users ORDER BY id DESC")->fetchAll();
+    foreach ($rows as &$r) $r['estado'] = tp_user_state($r);
+    if (!empty($m[3]) && $m[3] !== 'all') {
+        $want = ['active'=>'activo','deactive'=>'desactivado','expired'=>'vencido'][$m[3]];
+        $rows = array_values(array_filter($rows, fn($r) => $r['estado'] === $want));
+    }
+    echo json_encode(['users'=>$rows], JSON_PRETTY_PRINT); exit;
+}
+
 if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(16));
 $csrf = $_SESSION['csrf'];
 function csrf_ok(): bool { return hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf'] ?? ''); }
 $hasAdmin = (int)$db->query("SELECT COUNT(*) c FROM admins")->fetch()['c'] > 0;
-$msg = '';
+$msg = $_SESSION['flash'] ?? ''; unset($_SESSION['flash']);
+function flash(string $m): void { $_SESSION['flash'] = $m; }
+function back(string $page, string $sub = ''): void {
+    header('Location: /?page=' . urlencode($page) . ($sub ? '&sub=' . urlencode($sub) : '')); exit;
+}
+function valid_name(string $n): bool { return (bool)preg_match('/^[a-z][a-z0-9_-]{2,31}$/', $n); }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
     $act = $_POST['action'] ?? '';
     if ($act === 'setup' && !$hasAdmin) {
         $u = trim($_POST['username'] ?? 'admin'); $p = $_POST['password'] ?? '';
-        if (strlen($p) >= 8) {
-            $db->prepare("INSERT INTO admins(username,pass_hash) VALUES(?,?)")->execute([$u, password_hash($p, PASSWORD_DEFAULT)]);
-            $_SESSION['admin'] = $u; header('Location: /'); exit;
-        } $msg = 'La contraseña debe tener 8+ caracteres.';
+        if (strlen($p) >= 8 && valid_name(strtolower($u))) {
+            $db->prepare("INSERT INTO admins(username,pass_hash) VALUES(?,?)")->execute([strtolower($u), password_hash($p, PASSWORD_DEFAULT)]);
+            $_SESSION['admin'] = strtolower($u); back('dashboard');
+        } $msg = 'Usuario inválido o contraseña menor de 8 caracteres.';
     } elseif ($act === 'login') {
-        $st = $db->prepare("SELECT * FROM admins WHERE username=?"); $st->execute([trim($_POST['username'] ?? '')]);
+        $st = $db->prepare("SELECT * FROM admins WHERE username=?"); $st->execute([strtolower(trim($_POST['username'] ?? ''))]);
         $a = $st->fetch();
-        if ($a && password_verify($_POST['password'] ?? '', $a['pass_hash'])) { $_SESSION['admin'] = $a['username']; header('Location: /'); exit; }
-        $msg = 'Usuario o contraseña incorrectos.';
+        if ($a && ($a['status'] ?? 'active') === 'active' && password_verify($_POST['password'] ?? '', $a['pass_hash'])) {
+            $_SESSION['admin'] = $a['username']; back('dashboard');
+        } $msg = 'Usuario o contraseña incorrectos, o cuenta desactivada.';
     } elseif (!empty($_SESSION['admin'])) {
-        if ($act === 'logout') { session_destroy(); header('Location: /'); exit; }
-        if ($act === 'create') {
-            $kind = ($_POST['kind'] ?? 'uuid') === 'ssh' ? 'ssh' : 'uuid';
-            $name = strtolower(trim($_POST['username'] ?? ''));
-            $days = max(0, (int)($_POST['days'] ?? 30));
-            $end = $days > 0 ? date('Y-m-d', strtotime("+$days days")) : '';
-            if (!preg_match('/^[a-z][a-z0-9_-]{2,31}$/', $name)) $msg = 'Nombre inválido (minúsculas, 3-32).';
-            else {
-                try {
-                    $db->prepare("INSERT INTO users(kind,username,password,uuid,end_date,gb_limit) VALUES(?,?,?,?,?,?)")
-                       ->execute([$kind, $name, $_POST['password'] ?? '', $kind === 'uuid' ? tp_uuid() : '', $end, max(0,(int)($_POST['gb'] ?? 0))]);
-                    $msg = "Usuario $name creado.";
-                } catch (Throwable $e) { $msg = 'Ese nombre ya existe.'; }
+        $id = (int)($_POST['id'] ?? 0);
+        switch ($act) {
+            case 'logout': session_destroy(); header('Location: /'); exit;
+            case 'reboot': tp_queue('reboot'); flash('Reinicio encolado: lo ejecuta el cron de root en ≤5 min.'); back('dashboard');
+            case 'create': case 'bulk': {
+                $kind = ($_POST['kind'] ?? 'ssh') === 'uuid' ? 'uuid' : 'ssh';
+                $days = max(0, (int)($_POST['days'] ?? 30));
+                $startOn = !empty($_POST['start_on_connect']) ? 1 : 0;
+                $end = ($days > 0 && !$startOn) ? date('Y-m-d', strtotime("+$days days")) : '';
+                if (!empty($_POST['end_date'])) $end = $_POST['end_date'];
+                $made = 0; $names = [];
+                if ($act === 'bulk') {
+                    $count = min(200, max(1, (int)($_POST['count'] ?? 1)));
+                    $prefix = strtolower(trim($_POST['prefix'] ?? 'user'));
+                    $start = max(1, (int)($_POST['start'] ?? 1));
+                    for ($i = 0; $i < $count; $i++) $names[] = $prefix . ($start + $i);
+                } else $names[] = strtolower(trim($_POST['username'] ?? ''));
+                foreach ($names as $name) {
+                    if (!valid_name($name)) continue;
+                    $pass = $_POST['password'] ?? '';
+                    if ($pass === '') $pass = substr(bin2hex(random_bytes(6)), 0, (int)($_POST['pass_len'] ?? 8));
+                    try {
+                        $db->prepare("INSERT INTO users(kind,username,password,uuid,end_date,gb_limit,email,phone,description,limit_conn,protocol,port,start_on_connect,valid_days) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                           ->execute([$kind, $name, $kind === 'ssh' ? $pass : '', $kind === 'uuid' ? tp_uuid() : '', $end,
+                               max(0,(int)($_POST['gb'] ?? 0)), trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''),
+                               trim($_POST['description'] ?? ''), max(1,(int)($_POST['limit_conn'] ?? 1)),
+                               $_POST['protocol'] ?? 'vless', (int)($_POST['port'] ?? 0), $startOn, $days]);
+                        $made++;
+                    } catch (Throwable $e) {}
+                }
+                flash($made ? "Creados: $made usuario(s)." : 'No se creó ninguno (nombre inválido o repetido).');
+                back($kind === 'uuid' ? 'singbox' : 'users');
+            }
+            case 'edit': {
+                $st = $db->prepare("SELECT * FROM users WHERE id=?"); $st->execute([$id]); $u = $st->fetch();
+                if ($u) {
+                    $pass = ($_POST['password'] ?? '') !== '' ? $_POST['password'] : $u['password'];
+                    $db->prepare("UPDATE users SET password=?,email=?,phone=?,description=?,limit_conn=?,gb_limit=?,end_date=?,protocol=?,port=?,status=? WHERE id=?")
+                       ->execute([$pass, trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''), trim($_POST['description'] ?? ''),
+                           max(1,(int)($_POST['limit_conn'] ?? 1)), max(0,(int)($_POST['gb'] ?? 0)), $_POST['end_date'] ?? '',
+                           $_POST['protocol'] ?? $u['protocol'], (int)($_POST['port'] ?? 0),
+                           ($_POST['status'] ?? 'active') === 'active' ? 'active' : 'disabled', $id]);
+                    flash('Usuario actualizado.');
+                }
+                back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
+            }
+            case 'renew': case 'renew_bulk': {
+                $days = max(1, (int)($_POST['days'] ?? 30));
+                $ids = $act === 'renew' ? [$id] : array_map('intval', $_POST['ids'] ?? []);
+                foreach ($ids as $uid) {
+                    $st = $db->prepare("SELECT end_date FROM users WHERE id=?"); $st->execute([$uid]);
+                    $cur = $st->fetch()['end_date'] ?? '';
+                    $base = (!empty($_POST['from_today']) || !$cur || $cur < date('Y-m-d')) ? date('Y-m-d') : $cur;
+                    $db->prepare("UPDATE users SET end_date=?, status='active' WHERE id=?")
+                       ->execute([date('Y-m-d', strtotime("$base +$days days")), $uid]);
+                    if (!empty($_POST['reset_traffic'])) $db->prepare("UPDATE users SET traffic_used=0 WHERE id=?")->execute([$uid]);
+                }
+                flash('Renovado(s) +' . $days . ' días.');
+                back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
+            }
+            case 'toggle':
+                $db->prepare("UPDATE users SET status=CASE status WHEN 'active' THEN 'disabled' ELSE 'active' END WHERE id=?")->execute([$id]);
+                back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
+            case 'reset_traffic':
+                $db->prepare("UPDATE users SET traffic_used=0 WHERE id=?")->execute([$id]); flash('Tráfico reiniciado.');
+                back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
+            case 'delete': case 'delete_bulk': case 'delete_all': {
+                if ($act === 'delete') $db->prepare("DELETE FROM users WHERE id=?")->execute([$id]);
+                elseif ($act === 'delete_all') $db->prepare("DELETE FROM users WHERE kind=?")->execute([($_POST['kind'] ?? 'ssh') === 'uuid' ? 'uuid' : 'ssh']);
+                else foreach (array_map('intval', $_POST['ids'] ?? []) as $uid) $db->prepare("DELETE FROM users WHERE id=?")->execute([$uid]);
+                flash('Borrado(s).');
+                back(($_POST['kind'] ?? 'ssh') === 'uuid' ? 'singbox' : 'users');
+            }
+            case 'newuuid':
+                $db->prepare("UPDATE users SET uuid=? WHERE id=? AND kind='uuid'")->execute([tp_uuid(), $id]);
+                flash('Nuevo UUID generado.'); back('singbox');
+            case 'kill_user': tp_queue('kill_user', preg_replace('/[^a-z0-9_-]/', '', strtolower($_POST['username'] ?? '')));
+                flash('Desconexión encolada (cron de root ≤5 min).'); back('online');
+            case 'kill_pid': tp_queue('kill_pid', (string)(int)($_POST['pid'] ?? 0));
+                flash('Cierre de sesión encolado (cron de root ≤5 min).'); back('online');
+            case 'manager_create': {
+                $n = strtolower(trim($_POST['username'] ?? ''));
+                if (valid_name($n) && strlen($_POST['password'] ?? '') >= 8) {
+                    try { $db->prepare("INSERT INTO admins(username,pass_hash) VALUES(?,?)")->execute([$n, password_hash($_POST['password'], PASSWORD_DEFAULT)]); flash('Administrador creado.'); }
+                    catch (Throwable $e) { flash('Ese administrador ya existe.'); }
+                } else flash('Nombre inválido o contraseña menor de 8.');
+                back('managers');
+            }
+            case 'manager_toggle':
+                $db->prepare("UPDATE admins SET status=CASE status WHEN 'active' THEN 'disabled' ELSE 'active' END WHERE id=? AND username<>?")->execute([$id, $_SESSION['admin']]);
+                back('managers');
+            case 'manager_delete':
+                $db->prepare("DELETE FROM admins WHERE id=? AND username<>?")->execute([$id, $_SESSION['admin']]);
+                flash('Administrador borrado.'); back('managers');
+            case 'manager_edit': {
+                if (strlen($_POST['password'] ?? '') >= 8)
+                    $db->prepare("UPDATE admins SET pass_hash=? WHERE id=?")->execute([password_hash($_POST['password'], PASSWORD_DEFAULT), $id]);
+                flash('Contraseña actualizada.'); back('managers');
+            }
+            case 'settings_save': {
+                foreach ($_POST as $k => $v) if (str_starts_with($k, 'set_')) tp_set_setting(substr($k, 4), trim((string)$v));
+                flash('Ajustes guardados.'); back('settings', $_POST['sub'] ?? 'general');
+            }
+            case 'api_create':
+                $db->prepare("INSERT INTO api_tokens(token,description,allowed_ips) VALUES(?,?,?)")
+                   ->execute([bin2hex(random_bytes(20)), trim($_POST['description'] ?? ''), trim($_POST['allowed_ips'] ?? '')]);
+                flash('Token API creado.'); back('settings', 'api');
+            case 'api_renew':
+                $db->prepare("UPDATE api_tokens SET token=? WHERE id=?")->execute([bin2hex(random_bytes(20)), $id]);
+                flash('Token renovado.'); back('settings', 'api');
+            case 'api_delete':
+                $db->prepare("DELETE FROM api_tokens WHERE id=?")->execute([$id]); flash('Token borrado.'); back('settings', 'api');
+            case 'block_add':
+                try { $db->prepare("INSERT INTO blocked_ips(ip,note) VALUES(?,?)")->execute([trim($_POST['ip'] ?? ''), trim($_POST['note'] ?? '')]); } catch (Throwable $e) {}
+                flash('IP registrada para bloqueo (lo aplica el cron de root).'); tp_queue('block_ips'); back('settings', 'block');
+            case 'block_delete':
+                $db->prepare("DELETE FROM blocked_ips WHERE id=?")->execute([$id]); tp_queue('block_ips'); back('settings', 'block');
+            case 'ipadapter_add':
+                $db->prepare("INSERT INTO ip_adapters(domain,ip,note) VALUES(?,?,?)")->execute([trim($_POST['domain'] ?? ''), trim($_POST['ip'] ?? ''), trim($_POST['note'] ?? '')]);
+                flash('IP/dominio agregado.'); back('settings', 'ipadapter');
+            case 'ipadapter_toggle':
+                $db->prepare("UPDATE ip_adapters SET status=CASE status WHEN 'active' THEN 'disabled' ELSE 'active' END WHERE id=?")->execute([$id]);
+                back('settings', 'ipadapter');
+            case 'ipadapter_delete':
+                $db->prepare("DELETE FROM ip_adapters WHERE id=?")->execute([$id]); back('settings', 'ipadapter');
+            case 'backup_make': {
+                $dir = __DIR__ . '/data/backups'; @mkdir($dir, 0775, true);
+                $name = 'turbopanel-' . date('Ymd-His') . '.sqlite';
+                $db->exec("VACUUM INTO " . $db->quote($dir . '/' . $name));
+                flash('Respaldo creado: ' . $name); back('settings', 'backup');
+            }
+            case 'backup_delete': {
+                $f = __DIR__ . '/data/backups/' . basename($_POST['name'] ?? '');
+                if (is_file($f)) unlink($f);
+                flash('Respaldo borrado.'); back('settings', 'backup');
+            }
+            case 'backup_restore': {
+                $f = __DIR__ . '/data/backups/' . basename($_POST['name'] ?? '');
+                $target = getenv('TURBOPANEL_DB') ?: __DIR__ . '/data/turbopanel.sqlite';
+                if (is_file($f)) { copy($target, $target . '.antes-restaurar'); copy($f, $target); flash('Respaldo restaurado.'); }
+                back('settings', 'backup');
             }
         }
-        if ($act === 'renew') {
-            $days = max(1, (int)($_POST['days'] ?? 30));
-            $st = $db->prepare("SELECT end_date FROM users WHERE id=?"); $st->execute([(int)$_POST['id']]);
-            $cur = $st->fetch()['end_date'] ?? '';
-            $base = ($cur && $cur >= date('Y-m-d')) ? $cur : date('Y-m-d');
-            $db->prepare("UPDATE users SET end_date=?, status='active' WHERE id=?")
-               ->execute([date('Y-m-d', strtotime("$base +$days days")), (int)$_POST['id']]);
-            $msg = 'Renovado.';
-        }
-        if ($act === 'toggle') {
-            $db->prepare("UPDATE users SET status=CASE status WHEN 'active' THEN 'disabled' ELSE 'active' END WHERE id=?")->execute([(int)$_POST['id']]);
-        }
-        if ($act === 'delete') $db->prepare("DELETE FROM users WHERE id=?")->execute([(int)$_POST['id']]);
-        if ($act === 'newuuid') $db->prepare("UPDATE users SET uuid=? WHERE id=? AND kind='uuid'")->execute([tp_uuid(), (int)$_POST['id']]);
     }
 }
 
-if (!empty($_SESSION['admin']) && ($uri === '/export/xray' || $uri === '/export/singbox')) {
+if (!empty($_SESSION['admin']) && in_array($uri, ['/export/xray','/export/singbox'], true)) {
     header('Content-Type: application/json');
-    $rows = $db->query("SELECT * FROM users WHERE kind='uuid' AND status='active'")->fetchAll();
+    $rows = $db->query("SELECT * FROM users WHERE kind='uuid'")->fetchAll();
     $out = [];
     foreach ($rows as $r) {
-        if (tp_days_left($r['end_date'] ?: null, $r['status']) <= 0) continue;
+        if (tp_user_state($r) !== 'activo') continue;
         $out[] = $uri === '/export/xray'
             ? ['id' => $r['uuid'], 'email' => $r['username']]
-            : ['name' => $r['username'], 'uuid' => $r['uuid']];
+            : ['name' => $r['username'], 'uuid' => $r['uuid'], 'protocol' => $r['protocol']];
     }
     echo json_encode($uri === '/export/xray' ? ['clients' => $out] : ['users' => $out], JSON_PRETTY_PRINT); exit;
+}
+if (!empty($_SESSION['admin']) && $uri === '/backup/dl') {
+    $f = __DIR__ . '/data/backups/' . basename($_GET['name'] ?? '');
+    if (is_file($f)) {
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="' . basename($f) . '"');
+        readfile($f); exit;
+    }
+    http_response_code(404); exit('No existe');
 }
 ?>
 <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TURBO PANEL</title><style>
-body{font-family:system-ui;background:#0b0f17;color:#e8edf5;margin:0;padding:20px}
-.card{max-width:980px;margin:auto;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:22px}
-h1{color:#f5c542;margin:0 0 4px} .sub{color:#9fb0c3;margin-bottom:16px}
-input,select,button{padding:10px 12px;border-radius:10px;border:1px solid #33415c;background:#121a29;color:#e8edf5;margin:3px}
-button{background:#f5c542;color:#111;font-weight:700;cursor:pointer;border:0}
-table{width:100%;border-collapse:collapse;margin-top:14px}td,th{padding:9px;border-bottom:1px solid #26334a;text-align:left;font-size:14px;word-break:break-all}
-.msg{background:#17351f;padding:10px;border-radius:10px;margin:10px 0}.off{color:#ff7b7b}.on{color:#7be495}
-form.inline{display:inline}code{color:#ffd97a}
-</style></head><body><div class="card">
-<h1>⚡ TURBO PANEL</h1><div class="sub">Panel propio XRAYPRO / TURBO-VPN · CheckUser puerto 89 integrado</div>
+*{box-sizing:border-box}body{font-family:system-ui;background:#0b0f17;color:#e8edf5;margin:0}
+body.light{background:#f2f4f8;color:#17202e}body.light .side,body.light .card{background:#fff;color:#17202e}
+.layout{display:flex;min-height:100vh}.side{width:230px;background:#101827;border-right:1px solid #26334a;padding:18px;position:sticky;top:0;height:100vh}
+.logo{color:#f5c542;font-size:22px;font-weight:800}.side a{display:block;color:inherit;text-decoration:none;padding:10px 12px;border-radius:10px;margin:4px 0}
+.side a.on,.side a:hover{background:rgba(245,197,66,.15);color:#f5c542}.side .grp{color:#8fa3bd;font-size:12px;margin:14px 6px 4px;text-transform:uppercase}
+main{flex:1;padding:20px;min-width:0}.top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.card{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:20px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}.stat{font-size:28px;font-weight:800;color:#f5c542}
+input,select,button,textarea{padding:9px 11px;border-radius:10px;border:1px solid #33415c;background:#121a29;color:#e8edf5;margin:3px}
+body.light input,body.light select,body.light textarea{background:#fff;color:#17202e}
+button{background:#f5c542;color:#111;font-weight:700;cursor:pointer;border:0}button.ghost{background:#26334a;color:#e8edf5}
+table{width:100%;border-collapse:collapse;margin-top:12px}td,th{padding:8px;border-bottom:1px solid #26334a;text-align:left;font-size:14px;word-break:break-all}
+.msg{background:#17351f;color:#c9f5d2;padding:10px;border-radius:10px;margin:10px 0}.off{color:#ff7b7b}.on{color:#7be495}.warn{color:#ffd97a}
+form.inline{display:inline}code{color:#ffd97a}.tabs a{display:inline-block;padding:8px 12px;border:1px solid #33415c;border-radius:999px;margin:3px;color:inherit;text-decoration:none}
+.tabs a.on{background:#f5c542;color:#111;font-weight:700}details{margin:10px 0}summary{cursor:pointer;color:#f5c542;font-weight:700}
+.bar{height:10px;background:#26334a;border-radius:99px;overflow:hidden}.bar i{display:block;height:100%;background:#f5c542}
+@media(max-width:760px){.layout{display:block}.side{width:auto;height:auto;position:static}.side a{display:inline-block}}
+</style></head><body>
+<?php if (!$hasAdmin || empty($_SESSION['admin'])): ?>
+<div style="max-width:440px;margin:8vh auto" class="card">
+<div class="logo">⚡ TURBO PANEL</div><p>Panel propio XRAYPRO / TURBO-VPN</p>
 <?php if ($msg): ?><div class="msg"><?=tp_e($msg)?></div><?php endif; ?>
-<?php if (!$hasAdmin): ?>
-<h3>Crear administrador</h3>
+<?php if (!$hasAdmin): ?><h3>Crear administrador</h3>
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="setup">
-<input name="username" value="admin" required><input name="password" type="password" placeholder="Contraseña 8+" required><button>Crear y entrar</button></form>
-<?php elseif (empty($_SESSION['admin'])): ?>
-<h3>Entrar</h3>
+<input name="username" value="admin" required style="width:100%"><input name="password" type="password" placeholder="Contraseña 8+" required style="width:100%"><button style="width:100%">Crear y entrar</button></form>
+<?php else: ?><h3>Entrar</h3>
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="login">
-<input name="username" placeholder="Usuario" required><input name="password" type="password" placeholder="Contraseña" required><button>Entrar</button></form>
-<?php else: $users = $db->query("SELECT * FROM users ORDER BY id DESC")->fetchAll(); ?>
-<form method="post" style="float:right"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="logout"><button>Salir</button></form>
-<h3>Nuevo usuario</h3>
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="create">
-<select name="kind"><option value="uuid">UUID (V2Ray)</option><option value="ssh">SSH</option></select>
-<input name="username" placeholder="nombre" required>
-<input name="password" placeholder="clave (solo SSH)">
-<input name="days" type="number" value="30" min="0" title="días, 0 = sin vencimiento">
-<input name="gb" type="number" value="0" min="0" title="GB, 0 = sin límite">
-<button>Crear</button></form>
-<p><a href="/export/xray" style="color:#f5c542">Exportar clientes Xray (JSON)</a> ·
-<a href="/export/singbox" style="color:#f5c542">Exportar usuarios sing-box (JSON)</a></p>
-<table><tr><th>Usuario</th><th>Tipo</th><th>UUID / clave</th><th>Vence</th><th>Días</th><th>GB</th><th>Estado</th><th>Acciones</th></tr>
-<?php foreach ($users as $u): $d = tp_days_left($u['end_date'] ?: null, $u['status']); ?>
-<tr><td><?=tp_e($u['username'])?></td><td><?=tp_e($u['kind'])?></td>
-<td><code><?=tp_e($u['kind']==='uuid' ? $u['uuid'] : '••••••')?></code></td>
-<td><?=tp_e($u['end_date'] ?: 'sin vencimiento')?></td><td><?=$d >= 3650 ? '∞' : $d?></td><td><?=$u['gb_limit'] ?: '∞'?></td>
-<td class="<?=$u['status']==='active' && $d>0 ? 'on':'off'?>"><?=$u['status']==='active' ? ($d>0?'activo':'vencido') : 'apagado'?></td>
+<input name="username" placeholder="Usuario" required style="width:100%"><input name="password" type="password" placeholder="Contraseña" required style="width:100%"><button style="width:100%">Entrar</button></form>
+<?php endif; ?></div>
+<?php else:
+$menu = ['dashboard'=>'📊 Panel','users'=>'👤 Usuarios SSH','singbox'=>'🧩 Usuarios sing-box / V2Ray','online'=>'🟢 En línea','filtering'=>'🛡️ Estado de filtrado','managers'=>'👑 Administradores','settings'=>'⚙️ Ajustes','documents'=>'📄 Documentos'];
+?>
+<div class="layout"><aside class="side"><div class="logo">⚡ TURBO PANEL</div><p style="color:#8fa3bd"><?=tp_e($_SESSION['admin'])?></p>
+<?php foreach ($menu as $k=>$label): ?><a class="<?=$page===$k?'on':''?>" href="/?page=<?=$k?>"><?=$label?></a><?php endforeach; ?>
+<div class="grp">Exportar</div><a href="/export/xray">Clientes Xray JSON</a><a href="/export/singbox">Usuarios sing-box JSON</a>
+<form method="post" onsubmit="return confirm('¿Reiniciar el servidor?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reboot"><button class="ghost">↻ Reiniciar servidor</button></form>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="logout"><button>Salir</button></form>
+</aside><main>
+<div class="top"><h2 style="margin:0"><?=$menu[$page] ?? 'Panel'?></h2>
+<button class="ghost" onclick="document.body.classList.toggle('light')">🌙/☀️ Tema</button></div>
+<?php if ($msg): ?><div class="msg"><?=tp_e($msg)?></div><?php endif; ?>
+
+<?php if ($page === 'dashboard'):
+$s = tp_server_stats(); $all = $db->query("SELECT * FROM users")->fetchAll();
+$count = fn($f) => count(array_filter($all, $f));
+$memPct = $s['mem']['total'] ? round(100*$s['mem']['used']/$s['mem']['total']) : 0;
+$diskPct = $s['disk_total'] ? round(100*$s['disk_used']/$s['disk_total']) : 0;
+$traffic = array_sum(array_map(fn($u)=>(float)$u['traffic_used'], $all));
+?>
+<div class="grid">
+<div class="card">CPU<div class="stat"><?=$s['cpu']?>%</div><div class="bar"><i style="width:<?=min(100,$s['cpu'])?>%"></i></div>Carga <?=implode(' · ', array_map(fn($v)=>round($v,2), $s['load']))?></div>
+<div class="card">RAM<div class="stat"><?=$memPct?>%</div><div class="bar"><i style="width:<?=$memPct?>%"></i></div><?=round($s['mem']['used']/1048576,2)?> / <?=round($s['mem']['total']/1048576,2)?> GB</div>
+<div class="card">Disco<div class="stat"><?=$diskPct?>%</div><div class="bar"><i style="width:<?=$diskPct?>%"></i></div><?=round($s['disk_used']/1073741824,1)?> / <?=round($s['disk_total']/1073741824,1)?> GB</div>
+<div class="card">Servidor<div class="stat" style="font-size:18px"><?=tp_e($s['hostname'])?></div>PHP <?=tp_e($s['php'])?> · activo <?=floor($s['uptime']/86400)?>d <?=floor($s['uptime']%86400/3600)?>h</div>
+<div class="card">Usuarios<div class="stat"><?=count($all)?></div>SSH <?=$count(fn($u)=>$u['kind']==='ssh')?> · sing-box/V2Ray <?=$count(fn($u)=>$u['kind']==='uuid')?></div>
+<div class="card">Activos<div class="stat"><?=$count(fn($u)=>tp_user_state($u)==='activo')?></div>Desactivados <?=$count(fn($u)=>tp_user_state($u)==='desactivado')?> · Vencidos <?=$count(fn($u)=>tp_user_state($u)==='vencido')?></div>
+<div class="card">En línea<div class="stat"><?=count(tp_online_ssh())?></div>sesiones SSH</div>
+<div class="card">Tráfico registrado<div class="stat"><?=round($traffic,2)?> GB</div>CheckUser puerto 89 activo</div>
+</div>
+<div class="card"><h3>15 usuarios de mayor uso</h3><table><tr><th>Usuario</th><th>Tipo</th><th>Tráfico</th><th>Límite</th><th>Vence</th><th>Estado</th></tr>
+<?php foreach ($db->query("SELECT * FROM users ORDER BY traffic_used DESC LIMIT 15") as $u): ?>
+<tr><td><?=tp_e($u['username'])?></td><td><?=tp_e($u['kind'])?></td><td><?=round((float)$u['traffic_used'],2)?> GB</td><td><?=$u['gb_limit']?:'∞'?> GB</td><td><?=tp_e($u['end_date']?:'sin vencimiento')?></td><td><?=tp_user_state($u)?></td></tr>
+<?php endforeach; ?></table></div>
+
+<?php elseif ($page === 'users' || $page === 'singbox'):
+$kind = $page === 'singbox' ? 'uuid' : 'ssh';
+$q = trim($_GET['q'] ?? ''); $sort = $_GET['sort'] ?? 'all';
+$st = $db->prepare("SELECT * FROM users WHERE kind=? AND (username LIKE ? OR email LIKE ?) ORDER BY id DESC");
+$st->execute([$kind, "%$q%", "%$q%"]); $users = $st->fetchAll();
+if ($sort !== 'all') $users = array_values(array_filter($users, fn($u)=>tp_user_state($u)===$sort));
+$host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
+?>
+<div class="card"><form method="get"><input type="hidden" name="page" value="<?=$page?>">
+<input name="q" value="<?=tp_e($q)?>" placeholder="Buscar usuario o correo">
+<select name="sort"><?php foreach (['all'=>'Todos','activo'=>'Activos','desactivado'=>'Desactivados','vencido'=>'Vencidos','tráfico agotado'=>'Tráfico agotado'] as $k=>$v): ?>
+<option value="<?=$k?>" <?=$sort===$k?'selected':''?>><?=$v?></option><?php endforeach; ?></select><button>Buscar</button></form>
+
+<details open><summary>➕ Nuevo usuario <?=$kind==='uuid'?'sing-box / V2Ray':'SSH'?></summary>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="create"><input type="hidden" name="kind" value="<?=$kind?>">
+<input name="username" placeholder="usuario" required>
+<?php if ($kind==='ssh'): ?><input name="password" placeholder="contraseña"><?php else: ?>
+<select name="protocol"><?php foreach (['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC','hysteria2'=>'Hysteria2'] as $k=>$v): ?><option value="<?=$k?>"><?=$v?></option><?php endforeach; ?></select>
+<input name="port" type="number" placeholder="puerto"><?php endif; ?>
+<input name="email" placeholder="correo"><input name="phone" placeholder="teléfono">
+<input name="limit_conn" type="number" value="1" min="1" title="conexiones simultáneas">
+<input name="days" type="number" value="30" min="0" title="días">
+<label><input type="checkbox" name="start_on_connect" value="1"> vence desde la primera conexión</label>
+<input name="end_date" type="date" title="fecha de vencimiento">
+<input name="gb" type="number" value="0" min="0" title="GB, 0=sin límite">
+<input name="description" placeholder="descripción"><button>Agregar</button></form></details>
+
+<details><summary>👥 Crear en lote</summary>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="bulk"><input type="hidden" name="kind" value="<?=$kind?>">
+<input name="count" type="number" value="10" min="1" max="200" title="cantidad">
+<input name="prefix" placeholder="prefijo" value="user"><input name="start" type="number" value="1" title="número inicial">
+<input name="password" placeholder="clave (vacío=aleatoria)"><input name="pass_len" type="number" value="8" title="largo clave">
+<input name="limit_conn" type="number" value="1"><input name="days" type="number" value="30">
+<input name="gb" type="number" value="0"><button>Crear lote</button></form></details>
+</div>
+
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="kind" value="<?=$kind?>">
+<div class="card"><b>Acciones en lote:</b>
+<input name="days" type="number" value="30" style="width:70px">
+<button name="action" value="renew_bulk">Renovar seleccionados</button>
+<button name="action" value="delete_bulk" onclick="return confirm('¿Borrar seleccionados?')">Borrar seleccionados</button>
+<button name="action" value="delete_all" onclick="return confirm('¿Borrar TODOS estos usuarios?')">Borrar todos</button>
+<table><tr><th></th><th>Cliente / Usuario</th><th><?=$kind==='uuid'?'Protocolo / UUID':'Contraseña'?></th><th>Tráfico</th><th>Límite</th><th>Contacto</th><th>Días</th><th>Registro</th><th>Vence</th><th>Estado</th><th>Acciones</th></tr>
+<?php foreach ($users as $u): $d = tp_days_left($u['end_date'] ?: null, 'active'); $state = tp_user_state($u);
+$link = $kind==='uuid' ? ($u['protocol'] . '://' . $u['uuid'] . '@' . $host . ':' . ($u['port'] ?: 443) . '#' . $u['username'])
+                       : ('ssh://' . $u['username'] . '@' . $host . ':' . tp_setting('ssh_port','22')); ?>
+<tr><td><input type="checkbox" name="ids[]" value="<?=$u['id']?>"></td>
+<td><b><?=tp_e($u['username'])?></b><br><small><?=tp_e($u['description'])?></small></td>
+<td><?php if ($kind==='uuid'): ?><?=tp_e(strtoupper($u['protocol']))?> · puerto <?=$u['port']?:'-'?><br><code><?=tp_e($u['uuid'])?></code>
+<?php else: ?><code><?=tp_e($u['password'])?></code><?php endif; ?>
+<br><button type="button" class="ghost" onclick="navigator.clipboard.writeText(<?=json_encode($link)?>);this.textContent='¡Copiado!'">Copiar enlace</button></td>
+<td><?=round((float)$u['traffic_used'],2)?> / <?=$u['gb_limit']?:'∞'?> GB</td><td><?=$u['limit_conn']?></td>
+<td><?=tp_e($u['email'])?><br><?=tp_e($u['phone'])?></td><td><?=$u['end_date']?$d:'∞'?></td>
+<td><?=tp_e(substr((string)$u['created_at'],0,10))?></td><td><?=tp_e($u['end_date']?:'sin vencimiento')?></td>
+<td class="<?=$state==='activo'?'on':'off'?>"><?=$state?></td>
 <td>
-<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="renew"><input type="hidden" name="id" value="<?=$u['id']?>"><input name="days" type="number" value="30" style="width:58px"><button>Renovar</button></form>
-<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?=$u['id']?>"><button>On/Off</button></form>
-<?php if ($u['kind']==='uuid'): ?><form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="newuuid"><input type="hidden" name="id" value="<?=$u['id']?>"><button>Nuevo UUID</button></form><?php endif; ?>
-<form class="inline" method="post" onsubmit="return confirm('¿Borrar?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=$u['id']?>"><button>Borrar</button></form>
+<details><summary>Editar / Renovar</summary>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="edit"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>">
+<input name="password" placeholder="nueva clave (opcional)"><input name="email" value="<?=tp_e($u['email'])?>" placeholder="correo">
+<input name="phone" value="<?=tp_e($u['phone'])?>" placeholder="teléfono"><input name="description" value="<?=tp_e($u['description'])?>" placeholder="descripción">
+<input name="limit_conn" type="number" value="<?=$u['limit_conn']?>"><input name="gb" type="number" value="<?=$u['gb_limit']?>">
+<input name="end_date" type="date" value="<?=tp_e($u['end_date'])?>">
+<?php if ($kind==='uuid'): ?><select name="protocol"><?php foreach (['vless','vmess','trojan','shadowsocks','tuic','hysteria2'] as $p): ?><option <?=$u['protocol']===$p?'selected':''?>><?=$p?></option><?php endforeach; ?></select>
+<input name="port" type="number" value="<?=$u['port']?>"><?php endif; ?>
+<select name="status"><option value="active" <?=$u['status']==='active'?'selected':''?>>Activo</option><option value="disabled" <?=$u['status']!=='active'?'selected':''?>>Desactivado</option></select>
+<button>Guardar</button></form>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="renew"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>">
+<input name="days" type="number" value="30" style="width:70px">
+<label><input type="checkbox" name="from_today" value="1"> desde hoy</label>
+<label><input type="checkbox" name="reset_traffic" value="1"> reiniciar tráfico</label>
+<button>Renovar</button></form></details>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost"><?=$u['status']==='active'?'Desactivar':'Activar'?></button></form>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reset_traffic"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost">Reiniciar tráfico</button></form>
+<?php if ($kind==='uuid'): ?><form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="newuuid"><input type="hidden" name="id" value="<?=$u['id']?>"><button class="ghost">Nuevo UUID</button></form><?php endif; ?>
+<form class="inline" method="post" onsubmit="return confirm('¿Borrar usuario?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button>Borrar</button></form>
+</td></tr><?php endforeach; ?></table></div></form>
+
+<?php elseif ($page === 'online'): $online = tp_online_ssh(); ?>
+<div class="card"><h3>Usuarios en línea (SSH)</h3>
+<?php if (!$online): ?><p>Sin sesiones SSH detectadas ahora.</p><?php endif; ?>
+<table><tr><th>Usuario</th><th>Terminal</th><th>Desde</th><th>IP</th><th>Acción</th></tr>
+<?php foreach ($online as $o): ?><tr><td><?=tp_e($o['username'])?></td><td><?=tp_e($o['tty'])?></td><td><?=tp_e($o['since'])?></td><td><?=tp_e($o['ip'])?></td>
+<td><form class="inline" method="post" onsubmit="return confirm('¿Desconectar?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="kill_user"><input type="hidden" name="username" value="<?=tp_e($o['username'])?>"><button>Desconectar usuario</button></form></td></tr>
+<?php endforeach; ?></table>
+<p class="warn">La desconexión la aplica el cron de root en ≤5 min (el panel web no tiene sudo, por seguridad).</p></div>
+
+<?php elseif ($page === 'filtering'):
+$ip = trim(@shell_exec('hostname -I 2>/dev/null') ?: '');
+$ports = @shell_exec("ss -tln 2>/dev/null | awk 'NR>1{print \$4}' | head -30") ?: ''; ?>
+<div class="card"><h3>Comprobar IP / filtrado</h3>
+<p>IP(s) del servidor: <code><?=tp_e($ip ?: 'no detectada')?></code></p>
+<p>Dominio configurado: <code><?=tp_e(tp_setting('domain','(sin dominio)'))?></code></p>
+<p>Puertos en escucha:</p><pre><?=tp_e($ports ?: 'sin datos (ss no disponible)')?></pre>
+<p>Equivalente propio: aquí ves si el servidor responde y qué puertos escucha. El «anti-filtro» de XPanel dependía de un servicio pago del autor; en TURBO PANEL no hay dependencia externa: si una IP se filtra, cambia el dominio/IP en Ajustes &gt; IP / dominio.</p></div>
+
+<?php elseif ($page === 'managers'): ?>
+<div class="card"><details open><summary>➕ Nuevo administrador</summary>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="manager_create">
+<input name="username" placeholder="usuario" required><input name="password" type="password" placeholder="contraseña 8+" required><button>Crear</button></form></details>
+<table><tr><th>Administrador</th><th>Estado</th><th>Creado</th><th>Acciones</th></tr>
+<?php foreach ($db->query("SELECT * FROM admins ORDER BY id") as $a): ?>
+<tr><td><?=tp_e($a['username'])?></td><td class="<?=($a['status']??'active')==='active'?'on':'off'?>"><?=($a['status']??'active')==='active'?'activo':'desactivado'?></td>
+<td><?=tp_e(substr((string)($a['created_at']??''),0,10))?></td><td>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="manager_edit"><input type="hidden" name="id" value="<?=$a['id']?>">
+<input name="password" type="password" placeholder="nueva contraseña"><button class="ghost">Cambiar clave</button></form>
+<?php if ($a['username'] !== $_SESSION['admin']): ?>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="manager_toggle"><input type="hidden" name="id" value="<?=$a['id']?>"><button class="ghost">Activar/Desactivar</button></form>
+<form class="inline" method="post" onsubmit="return confirm('¿Borrar administrador?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="manager_delete"><input type="hidden" name="id" value="<?=$a['id']?>"><button>Borrar</button></form>
+<?php endif; ?></td></tr><?php endforeach; ?></table></div>
+
+<?php elseif ($page === 'documents'): ?>
+<div class="card"><h3>Documentos / ayuda</h3>
+<p><b>TURBO PANEL v2</b> — mismas pantallas que XPanel, código propio.</p>
+<ul>
+<li><b>Panel:</b> CPU, RAM, disco, usuarios activos/vencidos, en línea y mayor uso.</li>
+<li><b>Usuarios SSH:</b> crear, lote, editar, renovar, activar/desactivar, reiniciar tráfico, borrar, buscar y filtrar.</li>
+<li><b>sing-box / V2Ray:</b> igual, con protocolo, puerto, UUID y enlace copiable. Exporta JSON para Xray/sing-box.</li>
+<li><b>CheckUser 89:</b> <code>GET /?uuid=...</code> → <code>{"days":N}</code> para el chip de TURBO-VPN.</li>
+<li><b>En línea:</b> sesiones SSH y desconexión encolada al cron de root.</li>
+<li><b>Ajustes:</b> general, respaldo, API, bloqueo IP, dirección falsa, WordPress, IP/dominio, correo, Telegram, licencia y cron.</li>
+<li>Sin licencia: usuarios sing-box ilimitados (XPanel sin licencia limitaba a 4).</li>
+</ul></div>
+
+<?php elseif ($page === 'settings'):
+$tabs = ['general'=>'General','backup'=>'Respaldo','api'=>'API','block'=>'Bloquear IP','fake'=>'Dirección falsa','wordpress'=>'WordPress','ipadapter'=>'IP / dominio','mail'=>'Correo','telegram'=>'Telegram','license'=>'Licencia','cronjob'=>'Cron'];
+?>
+<div class="tabs"><?php foreach ($tabs as $k=>$v): ?><a class="<?=$sub===$k?'on':''?>" href="/?page=settings&sub=<?=$k?>"><?=$v?></a><?php endforeach; ?></div>
+
+<?php if ($sub === 'general'): ?>
+<div class="card"><h3>Ajustes generales</h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="settings_save"><input type="hidden" name="sub" value="general">
+<label>Dominio del servidor <input name="set_domain" value="<?=tp_e(tp_setting('domain'))?>" placeholder="ovhxray.tudominio.com"></label><br>
+<label>Puerto SSH <input name="set_ssh_port" type="number" value="<?=tp_e(tp_setting('ssh_port','22'))?>"></label>
+<label>Puerto SSH TLS <input name="set_ssh_tls_port" type="number" value="<?=tp_e(tp_setting('ssh_tls_port','443'))?>"></label><br>
+<label>Base de cálculo de tráfico (GB) <input name="set_traffic_base" type="number" value="<?=tp_e(tp_setting('traffic_base','1'))?>"></label><br>
+<label><input type="checkbox" name="set_multiuser" value="1" <?=tp_setting('multiuser')?'checked':''?>> Multiusuario (límite de conexiones)</label><br>
+<label><input type="checkbox" name="set_traffic_cron" value="1" <?=tp_setting('traffic_cron','1')?'checked':''?>> Calcular tráfico en cron</label><br>
+<label><input type="checkbox" name="set_show_log" value="1" <?=tp_setting('show_log')?'checked':''?>> Mostrar registro de conexiones</label><br>
+<label>Idioma <select name="set_lang"><option>Español</option></select></label>
+<label>Tema <select name="set_theme"><option value="dark">Oscuro</option><option value="light">Claro</option></select></label><br>
+<button>Guardar</button></form>
+<p class="warn">Cambiar puertos SSH se aplica desde XRAYPRO (menú del script); aquí quedan registrados para los enlaces del panel.</p></div>
+
+<?php elseif ($sub === 'backup'):
+$dir = __DIR__ . '/data/backups'; @mkdir($dir, 0775, true);
+$files = array_values(array_filter(scandir($dir) ?: [], fn($f)=>str_ends_with($f, '.sqlite'))); ?>
+<div class="card"><h3>Respaldo</h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="backup_make"><button>Crear respaldo</button></form>
+<table><tr><th>Nombre</th><th>Acción</th></tr>
+<?php foreach ($files as $f): ?><tr><td><?=tp_e($f)?></td><td>
+<a href="/backup/dl?name=<?=urlencode($f)?>" style="color:#f5c542">Descargar</a>
+<form class="inline" method="post" onsubmit="return confirm('¿Restaurar este respaldo?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="backup_restore"><input type="hidden" name="name" value="<?=tp_e($f)?>"><button class="ghost">Restaurar</button></form>
+<form class="inline" method="post" onsubmit="return confirm('¿Borrar respaldo?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="backup_delete"><input type="hidden" name="name" value="<?=tp_e($f)?>"><button>Borrar</button></form>
+</td></tr><?php endforeach; ?></table></div>
+
+<?php elseif ($sub === 'api'): ?>
+<div class="card"><h3>API</h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="api_create">
+<input name="description" placeholder="descripción"><input name="allowed_ips" placeholder="IPs permitidas (coma)"><button>Agregar token</button></form>
+<table><tr><th>Token</th><th>Descripción</th><th>IPs permitidas</th><th>Acción</th></tr>
+<?php foreach ($db->query("SELECT * FROM api_tokens ORDER BY id DESC") as $t): ?>
+<tr><td><code><?=tp_e($t['token'])?></code></td><td><?=tp_e($t['description'])?></td><td><?=tp_e($t['allowed_ips'])?></td><td>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="api_renew"><input type="hidden" name="id" value="<?=$t['id']?>"><button class="ghost">Renovar</button></form>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="api_delete"><input type="hidden" name="id" value="<?=$t['id']?>"><button>Borrar</button></form>
 </td></tr><?php endforeach; ?></table>
+<p>Uso: <code>/api/{token}/listuser</code> · <code>/api/{token}/listuser/active</code> · <code>/api/{token}/online</code></p></div>
+
+<?php elseif ($sub === 'block'): ?>
+<div class="card"><h3>Bloquear IP</h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="block_add">
+<input name="ip" placeholder="IP o rango" required><input name="note" placeholder="nota"><button>Bloquear</button></form>
+<table><tr><th>IP</th><th>Nota</th><th>Acción</th></tr>
+<?php foreach ($db->query("SELECT * FROM blocked_ips ORDER BY id DESC") as $b): ?>
+<tr><td><?=tp_e($b['ip'])?></td><td><?=tp_e($b['note'])?></td><td>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="block_delete"><input type="hidden" name="id" value="<?=$b['id']?>"><button>Quitar</button></form>
+</td></tr><?php endforeach; ?></table>
+<p class="warn">El bloqueo lo aplica el cron de root (iptables) en ≤5 min.</p></div>
+
+<?php elseif ($sub === 'fake' || $sub === 'wordpress'): ?>
+<div class="card"><h3><?=$sub==='fake'?'Dirección falsa':'WordPress'?></h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="settings_save"><input type="hidden" name="sub" value="<?=$sub?>">
+<label>Dirección del sitio <input name="set_fake_url" value="<?=tp_e(tp_setting('fake_url'))?>" placeholder="https://ejemplo.com"></label><br>
+<label><input type="checkbox" name="set_fake_enabled" value="1" <?=tp_setting('fake_enabled')?'checked':''?>> Activar página de fachada en la raíz</label><br>
+<button>Guardar</button></form>
+<p>Equivalente propio: la fachada se sirve desde el bloque nginx del panel (XRAYPRO). Instalar WordPress completo se hace aparte para no mezclarlo con el panel; aquí queda registrada la dirección.</p></div>
+
+<?php elseif ($sub === 'ipadapter'): ?>
+<div class="card"><h3>IP / dominio (rotación)</h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ipadapter_add">
+<input name="domain" placeholder="subdominio"><input name="ip" placeholder="IP"><input name="note" placeholder="nota"><button>Agregar</button></form>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="settings_save"><input type="hidden" name="sub" value="ipadapter">
+<label>Correo Cloudflare <input name="set_cf_email" value="<?=tp_e(tp_setting('cf_email'))?>"></label>
+<label>Cambio por tráfico (GB) <input name="set_ip_change_gb" type="number" value="<?=tp_e(tp_setting('ip_change_gb','0'))?>"></label>
+<label><input type="checkbox" name="set_ip_change_filter" value="1" <?=tp_setting('ip_change_filter')?'checked':''?>> Cambiar si se filtra (revisión cada 15 min)</label>
+<button>Guardar</button></form>
+<table><tr><th>Dominio</th><th>IP</th><th>Estado</th><th>Nota</th><th>Acción</th></tr>
+<?php foreach ($db->query("SELECT * FROM ip_adapters ORDER BY id DESC") as $r): ?>
+<tr><td><?=tp_e($r['domain'])?></td><td><?=tp_e($r['ip'])?></td><td><?=$r['status']==='active'?'activo':'desactivado'?></td><td><?=tp_e($r['note'])?></td><td>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ipadapter_toggle"><input type="hidden" name="id" value="<?=$r['id']?>"><button class="ghost">Activar/Desactivar</button></form>
+<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="ipadapter_delete"><input type="hidden" name="id" value="<?=$r['id']?>"><button>Borrar</button></form>
+</td></tr><?php endforeach; ?></table></div>
+
+<?php elseif ($sub === 'mail' || $sub === 'telegram'): ?>
+<div class="card"><h3><?=$sub==='mail'?'Correo (SMTP)':'Telegram'?></h3>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="settings_save"><input type="hidden" name="sub" value="<?=$sub?>">
+<?php if ($sub==='mail'): ?>
+<label>Servidor SMTP <input name="set_smtp_host" value="<?=tp_e(tp_setting('smtp_host'))?>"></label>
+<label>Puerto <input name="set_smtp_port" type="number" value="<?=tp_e(tp_setting('smtp_port','587'))?>"></label><br>
+<label>Usuario <input name="set_smtp_user" value="<?=tp_e(tp_setting('smtp_user'))?>"></label>
+<label>Contraseña <input name="set_smtp_pass" type="password" value="<?=tp_e(tp_setting('smtp_pass'))?>"></label><br>
+<label>Correo remitente <input name="set_smtp_email" value="<?=tp_e(tp_setting('smtp_email'))?>"></label>
+<label>Nombre remitente <input name="set_smtp_name" value="<?=tp_e(tp_setting('smtp_name','TURBO PANEL'))?>"></label>
+<?php else: ?>
+<label>Token del bot <input name="set_tg_token" value="<?=tp_e(tp_setting('tg_token'))?>" style="width:340px"></label><br>
+<label>Chat ID <input name="set_tg_chat" value="<?=tp_e(tp_setting('tg_chat'))?>"></label>
+<label><input type="checkbox" name="set_tg_backup" value="1" <?=tp_setting('tg_backup')?'checked':''?>> Respaldo y avisos de vencimiento cada 12 h</label>
+<?php endif; ?><br><button>Guardar</button></form>
+<p>Queda guardado para los avisos del cron; no se envía nada sin tu configuración.</p></div>
+
+<?php elseif ($sub === 'license'): ?>
+<div class="card"><h3>Licencia</h3>
+<p class="on"><b>TURBO PANEL es tuyo: sin licencia, sin límite de usuarios sing-box y sin validar contra ningún servidor externo.</b></p>
+<p>En XPanel la licencia Pro desbloqueaba sing-box ilimitado, rotación de IP y multi-servidor. Aquí todo eso es propio o equivalente sin pago.</p></div>
+
+<?php elseif ($sub === 'cronjob'): ?>
+<div class="card"><h3>Cron</h3>
+<p>Tareas del panel (las instala XRAYPRO):</p>
+<ul><li><code>*/5 * * * * root php apply-ssh.php</code> — aplica usuarios SSH, vencimientos, desconexiones y bloqueos.</li>
+<li>CheckUser 89 como servicio permanente.</li></ul>
+<p>Si algo no se aplica en 5 minutos, revisa en XRAYPRO: Panel web &gt; TURBO PANEL &gt; Ver logs.</p></div>
 <?php endif; ?>
-</div></body></html>
+
+<?php endif; ?>
+</main></div>
+<?php endif; ?>
+</body></html>

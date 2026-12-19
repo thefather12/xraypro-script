@@ -28,3 +28,23 @@ foreach ($rows as $u) {
     }
 }
 echo "OK " . count($rows) . " usuarios SSH revisados\n";
+
+// Acciones encoladas desde el panel (desconectar, bloquear IP, reiniciar)
+try {
+    $q = tp_db()->query("SELECT * FROM action_queue WHERE done=0 ORDER BY id")->fetchAll();
+    foreach ($q as $a) {
+        if ($a['action'] === 'kill_user' && preg_match('/^[a-z][a-z0-9_-]{2,31}$/', $a['param']))
+            shell_exec('pkill -KILL -u ' . escapeshellarg($a['param']) . ' 2>/dev/null');
+        if ($a['action'] === 'kill_pid' && (int)$a['param'] > 1)
+            shell_exec('kill -9 ' . (int)$a['param'] . ' 2>/dev/null');
+        if ($a['action'] === 'block_ips') {
+            shell_exec('iptables -N TURBOPANEL 2>/dev/null; iptables -F TURBOPANEL 2>/dev/null');
+            foreach (tp_db()->query("SELECT ip FROM blocked_ips") as $b)
+                if (filter_var(trim($b['ip']), FILTER_VALIDATE_IP))
+                    shell_exec('iptables -A TURBOPANEL -s ' . escapeshellarg(trim($b['ip'])) . ' -j DROP 2>/dev/null');
+            shell_exec('iptables -C INPUT -j TURBOPANEL 2>/dev/null || iptables -I INPUT -j TURBOPANEL 2>/dev/null');
+        }
+        if ($a['action'] === 'reboot') shell_exec('systemctl reboot 2>/dev/null || reboot 2>/dev/null');
+        tp_db()->prepare("UPDATE action_queue SET done=1 WHERE id=?")->execute([$a['id']]);
+    }
+} catch (Throwable $e) { echo "cola: " . $e->getMessage() . "\n"; }
