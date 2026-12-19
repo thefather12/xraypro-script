@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.46"
+XRAYPRO_VERSION="5.47"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -5327,8 +5327,12 @@ ssh_fw_open() {  # puerto protocolo
 }
 
 setup_udpgw() {
-    read -rp "Puerto UDPGW [$(ssh_svc_get udpgw port)]: " port; port="${port:-$(ssh_svc_get udpgw port)}"
-    ssh_svc_set udpgw port "$port"; ssh_svc_set udpgw enabled True
+    local port
+    while true; do
+        read -rp "Puerto UDPGW [$(ssh_svc_get udpgw port)]: " port; port="${port:-$(ssh_svc_get udpgw port)}"
+        proto_validar_puertos udpgw "$port" && break
+    done
+    ssh_ports_set udpgw "$port"; ssh_svc_set udpgw enabled True
     if ! command -v badvpn-udpgw >/dev/null 2>&1; then
         ssh_apt badvpn
     fi
@@ -5364,6 +5368,13 @@ setup_slowdns() {
     echo "(registro NS ns.tudominio.com -> $(server_address))."
     read -rp "Dominio NS (ej. ns.tudominio.com): " dominio
     [[ -z "$dominio" ]] && { err "Sin dominio no se puede."; return; }
+    local sport
+    while true; do
+        read -rp "Puerto SlowDNS (UDP) [$(ssh_svc_get slowdns port)]: " sport
+        sport="${sport:-$(ssh_svc_get slowdns port)}"
+        proto_validar_puertos slowdns "$sport" && break
+    done
+    ssh_ports_set slowdns "$sport"
     ssh_svc_set slowdns domain "$dominio"; ssh_svc_set slowdns enabled True
     # Un binario presente pero roto (descarga cortada, HTML de
     # error, otra arquitectura) da "Exec format error" en
@@ -5436,8 +5447,12 @@ EOF
 }
 
 setup_bhttp() {
-    read -rp "Puerto BHTTP [$(ssh_svc_get bhttp port)]: " port; port="${port:-$(ssh_svc_get bhttp port)}"
-    ssh_svc_set bhttp port "$port"; ssh_svc_set bhttp enabled True
+    local port
+    while true; do
+        read -rp "Puerto BHTTP [$(ssh_svc_get bhttp port)]: " port; port="${port:-$(ssh_svc_get bhttp port)}"
+        proto_validar_puertos bhttp "$port" && break
+    done
+    ssh_ports_set bhttp "$port"; ssh_svc_set bhttp enabled True
     write_bhttp_server
     cat > /etc/systemd/system/xraypro-bhttp.service <<EOF
 [Unit]
@@ -5470,8 +5485,12 @@ EOF
 }
 
 setup_hcr() {
-    read -rp "Puertos HCR separados por coma [$(ssh_ports_get hcr)]: " port; port="${port:-$(ssh_ports_get hcr)}"
-    port="${port:-8080}"
+    local port
+    while true; do
+        read -rp "Puertos HCR separados por coma [$(ssh_ports_get hcr)]: " port; port="${port:-$(ssh_ports_get hcr)}"
+        port="${port:-8080}"
+        proto_validar_puertos hcr "$port" && break
+    done
     ssh_ports_set hcr "$port"; port="$(ssh_ports_get hcr)"; ssh_svc_set hcr enabled True
     write_hcr_server
     cat > /etc/systemd/system/xraypro-hcr.service <<EOF
@@ -5551,11 +5570,161 @@ json.dump(data, open(f, "w"), indent=2)
 PY
 }
 
-ssh_ask_ports() {  # clave -> eco de la lista elegida
-    local actual; actual="$(ssh_ports_get "$1")"
-    read -rp "Puertos (separados por coma) [$actual]: " lista
-    lista="${lista:-$actual}"
-    echo "$lista"
+# ---------- puertos: apagado NO reserva ----------
+# Un protocolo apagado no reserva su puerto: solo bloquea un
+# servicio ACTIVO que realmente escucha ahí (ss). Si el puerto
+# lo tiene guardado un protocolo apagado, se ofrece liberarlo
+# o reasignarlo, pero nunca impide usarlo en otro protocolo.
+
+proto_nombre() {
+    case "$1" in
+        openssh) echo "OpenSSH" ;; dropbear) echo "Dropbear" ;;
+        stunnel) echo "Stunnel (SSL)" ;; sslh) echo "SSLH" ;;
+        ws) echo "WebSocket" ;; wss) echo "WebSocket+SSL" ;;
+        squid) echo "Squid" ;; openvpn) echo "OpenVPN" ;;
+        udpgw) echo "UDPGW" ;; slowdns) echo "SlowDNS" ;;
+        bhttp) echo "BHTTP" ;; udpcustom) echo "UDP-Custom" ;;
+        hysteria) echo "UDP-Hysteria" ;; hcr) echo "HCR" ;;
+        py_simple) echo "Proxy Python SIMPLE" ;;
+        py_secured) echo "Proxy Python SECURED" ;;
+        py_direct) echo "Proxy Python DIRECT" ;;
+        py_openvpn) echo "Proxy Python OPENVPN" ;;
+        py_get) echo "Proxy Python GETTUNEL" ;;
+        py_bypass) echo "Proxy Python TCP BYPASS" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+proto_tipo_puerto() {  # clave -> tcp|udp
+    case "$1" in
+        slowdns|openvpn|udpcustom|hysteria|udpgw) echo "udp" ;;
+        *) echo "tcp" ;;
+    esac
+}
+
+proto_escuchando() {  # puerto tcp|udp -> línea de ss si escucha
+    local flag="-ltnp"; [[ "$2" == "udp" ]] && flag="-lunp"
+    ss $flag 2>/dev/null | awk -v suf=":$1" '$4 ~ suf"$" {print; exit}'
+}
+
+proto_duenos() {  # clave puerto -> otras claves que lo tienen guardado
+    python3 - "$DATA_FILE" "$1" "$2" <<'PY'
+import json, sys
+f, clave, puerto = sys.argv[1], sys.argv[2], int(sys.argv[3])
+svc = json.load(open(f)).get("ssh", {}).get("services", {})
+for nombre, s in svc.items():
+    if nombre == clave:
+        continue
+    puertos = s.get("ports", [s.get("port", 0)])
+    if puerto in [int(x) for x in puertos if str(x).isdigit()]:
+        print(nombre)
+PY
+}
+
+proto_liberar_puerto() {  # clave puerto: lo quita de ese protocolo
+    python3 - "$DATA_FILE" "$1" "$2" <<'PY'
+import json, sys
+f, clave, puerto = sys.argv[1], sys.argv[2], int(sys.argv[3])
+d = json.load(open(f)); s = d["ssh"]["services"][clave]
+s["ports"] = [int(x) for x in s.get("ports", [s.get("port", 0)])
+              if str(x).isdigit() and int(x) != puerto]
+s["port"] = s["ports"][0] if s["ports"] else 0
+if not s["ports"]:
+    s["enabled"] = False
+if "entries" in s:
+    s["entries"] = [e for e in s["entries"] if int(e.get("accept", 0)) != puerto]
+json.dump(d, open(f, "w"), indent=2)
+PY
+}
+
+proto_puerto_libre_sugerido() {  # desde -> primer puerto sin dueño ni escucha
+    local p="$1" tipo="${2:-tcp}" i
+    for i in $(seq 1 200); do
+        p=$((p + 1)); (( p > 65535 )) && p=1025
+        [[ -n "$(proto_escuchando "$p" "$tipo")" ]] && continue
+        [[ -n "$(proto_duenos "" "$p")" ]] && continue
+        echo "$p"; return
+    done
+    echo 0
+}
+
+proto_reasignar_puerto() {  # clave puerto_viejo puerto_nuevo
+    python3 - "$DATA_FILE" "$1" "$2" "$3" <<'PY'
+import json, sys
+f, clave, viejo, nuevo = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+d = json.load(open(f)); s = d["ssh"]["services"][clave]
+s["ports"] = [nuevo if int(x) == viejo else int(x)
+              for x in s.get("ports", [s.get("port", 0)]) if str(x).isdigit()]
+s["port"] = s["ports"][0] if s["ports"] else 0
+if "entries" in s:
+    for e in s["entries"]:
+        if int(e.get("accept", 0)) == viejo:
+            e["accept"] = nuevo
+json.dump(d, open(f, "w"), indent=2)
+PY
+}
+
+# Valida una lista de puertos para un protocolo. Devuelve 1 solo
+# si hay choque REAL: otro protocolo activo con ese puerto o un
+# proceso escuchando ahí que no sea este mismo servicio.
+proto_validar_puertos() {  # clave "8080,8880"
+    local clave="$1" lista="$2" tipo; tipo="$(proto_tipo_puerto "$clave")"
+    local unit; unit="$(ssh_proto_unit "$clave")"
+    local actuales; actuales=",$(ssh_ports_get "$clave"),"
+    local vistos=" " p dueno dueno_unit escucha resp nuevo
+    for p in $(echo "$lista" | tr ',' ' '); do
+        if ! [[ "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+            err "Puerto no válido: $p" >&2; return 1
+        fi
+        [[ "$vistos" == *" $p "* ]] && continue
+        vistos="$vistos$p "
+        for dueno in $(proto_duenos "$clave" "$p"); do
+            dueno_unit="$(ssh_proto_unit "$dueno")"
+            # wss y stunnel comparten proceso: no chocan entre sí.
+            [[ "$dueno_unit" == "$unit" ]] && continue
+            if systemctl is-active --quiet "$dueno_unit" 2>/dev/null; then
+                err "El puerto $p lo está usando $(proto_nombre "$dueno") (activo). Apágalo o elige otro puerto." >&2
+                return 1
+            fi
+            echo "  $(proto_nombre "$dueno") está apagado: su puerto $p NO está reservado, puedes usarlo." >&2
+            read -rp "  ¿Liberarlo de $(proto_nombre "$dueno")? [l=liberar, r=reasignar, Enter=dejarlo]: " resp
+            case "$resp" in
+                l|L)
+                    proto_liberar_puerto "$dueno" "$p"
+                    echo "  Puerto $p liberado de $(proto_nombre "$dueno")." >&2 ;;
+                r|R)
+                    nuevo="$(proto_puerto_libre_sugerido "$p" "$tipo")"
+                    if [[ "$nuevo" != "0" ]]; then
+                        proto_reasignar_puerto "$dueno" "$p" "$nuevo"
+                        echo "  $(proto_nombre "$dueno") reasignado al puerto $nuevo." >&2
+                    fi ;;
+            esac
+        done
+        escucha="$(proto_escuchando "$p" "$tipo")"
+        if [[ -n "$escucha" ]]; then
+            # Reconfigurar el mismo puerto que ya escucha este servicio: ok.
+            if systemctl is-active --quiet "$unit" 2>/dev/null && [[ "$actuales" == *",$p,"* ]]; then
+                continue
+            fi
+            err "El puerto $p ya está en uso de verdad: $escucha" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+ssh_ask_ports() {  # clave -> eco de la lista elegida (validada)
+    local actual lista
+    while true; do
+        actual="$(ssh_ports_get "$1")"
+        read -rp "Puertos (separados por coma) [$actual]: " lista
+        lista="${lista:-$actual}"
+        lista="$(echo "$lista" | tr -d ' ')"
+        if proto_validar_puertos "$1" "$lista"; then
+            echo "$lista"; return
+        fi
+        echo "  Elige otro puerto (un protocolo apagado no reserva el suyo)." >&2
+    done
 }
 
 stunnel_unit_write() {
@@ -5729,10 +5898,7 @@ stunnel_ask_sslport() {  # eco del puerto SSL (libre o ya nuestro)
         if ! [[ "$puerto" =~ ^[0-9]+$ ]]; then
             err "Puerto no válido." >&2; continue
         fi
-        local ocupante; ocupante="$(ss -ltnp 2>/dev/null | grep ":$puerto " | head -1)"
-        if [[ -n "$ocupante" && "$ocupante" != *stunnel* ]]; then
-            err "Ese puerto ya está en uso: $ocupante" >&2; continue
-        fi
+        proto_validar_puertos stunnel "$puerto" || continue
         break
     done
     echo "$puerto"
@@ -5786,6 +5952,7 @@ stunnel_pydirect() {
     if [[ "$wsp" != "80" ]]; then
         warn "El Proxy Python está en el puerto $wsp; el 443 redirigirá a ese puerto."
     fi
+    proto_validar_puertos stunnel "443" || return
     local actuales; actuales="$(stunnel_entries | grep -v '^443:' | paste -sd, -)"
     if [[ -n "$actuales" ]]; then
         stunnel_entries_set "$actuales,443:$wsp"
@@ -5908,10 +6075,7 @@ setup_ws() {
         if ! [[ "$puerto" =~ ^[0-9]+$ ]]; then
             err "Puerto no válido."; continue
         fi
-        local ocupante; ocupante="$(ss -ltnp 2>/dev/null | grep ":$puerto " | head -1)"
-        if [[ -n "$ocupante" && "$ocupante" != *python* ]]; then
-            err "Ese puerto ya está en uso: $ocupante"; continue
-        fi
+        proto_validar_puertos ws "$puerto" || continue
         break
     done
     local localp=""
@@ -6111,7 +6275,11 @@ EOF
         systemctl restart xraypro-py_direct 2>/dev/null || true
     fi
     ssh_apt stunnel4
-    read -rp "Puerto SSL para PyDirect [8443]: " pssl; pssl="${pssl:-8443}"
+    local pssl
+    while true; do
+        read -rp "Puerto SSL para PyDirect [8443]: " pssl; pssl="${pssl:-8443}"
+        proto_validar_puertos stunnel "$pssl" && break
+    done
     python3 - "$DATA_FILE" "$pssl" <<'PY'
 import json, sys
 f, p = sys.argv[1], int(sys.argv[2])
@@ -6209,6 +6377,8 @@ for i, (clave, nombre) in enumerate(nombres, 11):
     puertos = ",".join(str(p) for p in svc.get(clave, {}).get("ports", [svc.get(clave, {}).get("port", "-")]))
     line(YELLOW, f"{i}) {nombre:<18} :{puertos:<14} {marca}")
 line(YELLOW, "25) Proxies Python (SIMPLE/DIRECT/GET...)")
+print(f"{YELLOW}│{OFF}  {GREY}Un protocolo apagado no reserva su puerto:{OFF}")
+print(f"{YELLOW}│{OFF}  {GREY}puedes usarlo en otro protocolo.{OFF}")
 
 bottom(YELLOW)
 print("  0) Volver al menú principal")
@@ -6274,8 +6444,21 @@ PYEOF
         case "$op" in
             1) ssh_proto_setup "$clave" ;;
             2) ssh_proto_setup "$clave" ;;
-            3) systemctl start "$unit" 2>/dev/null && ok "$nombre encendido." || err "No arrancó; configúralo primero (opción 1)." ;;
-            4) systemctl stop "$unit" 2>/dev/null; ok "$nombre apagado." ;;
+            3)
+                if proto_validar_puertos "$clave" "$(ssh_ports_get "$clave")"; then
+                    if systemctl start "$unit" 2>/dev/null; then
+                        ssh_svc_set "$clave" enabled True
+                        ok "$nombre encendido."
+                    else
+                        err "No arrancó; configúralo primero (opción 1)."
+                    fi
+                fi
+                ;;
+            4)
+                systemctl stop "$unit" 2>/dev/null
+                ssh_svc_set "$clave" enabled False
+                ok "$nombre apagado. Su puerto queda libre para otro protocolo."
+                ;;
             5) ssh_proto_estado "$clave" "$nombre" "$unit" ;;
             6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && stunnel_add_port ;;
             7) [[ "$clave" == "stunnel" ]] && stunnel_pydirect ;;
