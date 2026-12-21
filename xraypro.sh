@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.53"
+XRAYPRO_VERSION="5.54"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -7448,6 +7448,145 @@ NGINX
         | awk '{print "  " $1}' | head -25
 }
 
+# ---------- GCP Cloud Run (dominio run.app) ----------
+# Paquete seguro fiel al sshws-gcp-config original, servido solo desde
+# nuestro repo ($REPO_RAW/gcp/). Necesita gcloud con la sesión Google
+# de Antonio: nunca se pide contraseña aquí; el login es el oficial
+# de gcloud (auth login / init) o Cloud Shell, donde ya viene.
+GCP_DIR="$BASE_DIR/gcp"
+gcp_asegurar_paquete() {
+    local archivos=(ssh-manager.sh build-service-ssh.sh edit-service-ssh.sh \
+        remove-service-ssh.sh fix-423-too-many-requests.sh \
+        install-ssh-manager.sh README.md \
+        sshws-gcp/Dockerfile sshws-gcp/main.go sshws-gcp/go.mod)
+    local f falta=0
+    for f in "${archivos[@]}"; do [[ -s "$GCP_DIR/$f" ]] || falta=1; done
+    if [[ "$falta" == "1" ]]; then
+        info "Descargando paquete GCP desde nuestro repo (thefather12/xraypro-script/gcp)..."
+        mkdir -p "$GCP_DIR/sshws-gcp"
+        for f in "${archivos[@]}"; do
+            curl -fsSL --max-time 30 "$REPO_RAW/gcp/$f?v=$(date +%s)" -o "$GCP_DIR/$f" \
+                || { err "No pude bajar gcp/$f de nuestro repo."; return 1; }
+            [[ -s "$GCP_DIR/$f" ]] || { err "gcp/$f llegó vacío."; return 1; }
+        done
+        chmod +x "$GCP_DIR"/*.sh
+        ok "Paquete GCP listo en $GCP_DIR"
+    fi
+    return 0
+}
+
+gcp_instalar_gcloud() {
+    warn "Se instalará Google Cloud CLI desde el repo oficial de Google (apt)."
+    read -rp "¿Instalar gcloud oficial ahora? [s/N]: " r
+    [[ "$r" == "s" || "$r" == "S" ]] || return 1
+    apt-get update -y >/dev/null 2>&1
+    apt-get install -y apt-transport-https ca-certificates gnupg curl >/dev/null 2>&1
+    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
+        | gpg --dearmor --yes -o /usr/share/keyrings/cloud.google.gpg \
+        || { err "No pude bajar la llave oficial de Google."; return 1; }
+    echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
+        > /etc/apt/sources.list.d/google-cloud-sdk.list
+    apt-get update -y >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y google-cloud-cli \
+        || { err "Falló la instalación de google-cloud-cli."; return 1; }
+    command -v gcloud >/dev/null && ok "gcloud instalado: $(gcloud --version 2>/dev/null | head -1)"
+}
+
+gcp_guia_cloud_shell() {
+    render_card cyan "GCP EN CLOUD SHELL (RECOMENDADO)" \
+        "1) En tu teléfono/PC abre: console.cloud.google.com" \
+        "2) Toca el icono de Cloud Shell (terminal arriba a la derecha)." \
+        "   Ahí gcloud y docker ya vienen, con tu sesión Google." \
+        "3) Pega en pedazos cortos:" \
+        "   A=https://raw.githubusercontent.com" \
+        "   B=/thefather12/xraypro-script/main/gcp" \
+        "   mkdir -p gcp/sshws-gcp && cd gcp" \
+        "   for f in ssh-manager.sh build-service-ssh.sh edit-service-ssh.sh remove-service-ssh.sh fix-423-too-many-requests.sh install-ssh-manager.sh; do curl -fsSLO \$A\$B/\$f; done" \
+        "   cd sshws-gcp" \
+        "   for f in Dockerfile main.go go.mod; do curl -fsSLO \$A\$B/sshws-gcp/\$f; done" \
+        "   cd .. && bash ssh-manager.sh" \
+        "Nunca escribas tu contraseña Google en un script: el login" \
+        "es solo el oficial de Google/gcloud."
+}
+
+gcp_cuenta() {
+    local cuenta proyecto
+    cuenta="$(gcloud config get-value account 2>/dev/null)"
+    proyecto="$(gcloud config get-value project 2>/dev/null)"
+    if [[ -z "$cuenta" || -z "$proyecto" ]]; then
+        warn "gcloud no tiene sesión/proyecto en esta VPS."
+        render_submenu cyan "SESIÓN GOOGLE (OFICIAL)" \
+            "1) gcloud init (login oficial de Google)" \
+            "2) gcloud auth login --no-launch-browser (pegar código)" \
+            "3) Mejor en Cloud Shell (guía)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) gcloud init ;;
+            2) gcloud auth login --no-launch-browser ;;
+            3) gcp_guia_cloud_shell; return 1 ;;
+            *) return 1 ;;
+        esac
+        cuenta="$(gcloud config get-value account 2>/dev/null)"
+        proyecto="$(gcloud config get-value project 2>/dev/null)"
+        [[ -z "$cuenta" ]] && { err "Sin sesión Google todavía."; return 1; }
+    fi
+    render_card cyan "CUENTA GOOGLE ACTIVA" \
+        "Cuenta:   $cuenta" \
+        "Proyecto: ${proyecto:-(sin proyecto, corre gcloud init)}"
+    read -rp "¿Continuar con esta cuenta/proyecto? [s/N]: " r
+    [[ "$r" == "s" || "$r" == "S" ]]
+}
+
+tool_gcp_cloudrun() {
+    gcp_asegurar_paquete || return
+    if ! command -v gcloud >/dev/null 2>&1; then
+        warn "En esta VPS no está gcloud (hace falta tu sesión Google)."
+        render_submenu cyan "GCP CLOUD RUN — FALTA GCLOUD" \
+            "1) Instalar gcloud oficial de Google aquí" \
+            "2) Hacerlo en Cloud Shell (guía, recomendado)"
+        read -rp "Elige: " op
+        case "$op" in
+            1) gcp_instalar_gcloud || return ;;
+            2) gcp_guia_cloud_shell; return ;;
+            *) return ;;
+        esac
+    fi
+    gcp_cuenta || return
+    while true; do
+        render_submenu cyan "GCP CLOUD RUN (DOMINIO run.app)" \
+            "1) Construir servicio (build)" \
+            "2) Editar servicio (DHOST/DPORT)" \
+            "3) Remover servicio/imagen/repo" \
+            "4) Reparar 423 (reiniciar servicios)" \
+            "5) Panel SSH-WS completo (manager)" \
+            "6) Instalar comando manager-ssh" \
+            "7) Cambiar cuenta/proyecto Google" \
+            "8) Guía Cloud Shell"
+        read -rp "Elige: " op
+        case "$op" in
+            1)
+                if ! command -v docker >/dev/null 2>&1; then
+                    warn "Construir la imagen necesita docker y en esta VPS no está."
+                    read -rp "¿Instalar docker.io con apt? [s/N]: " r
+                    if [[ "$r" == "s" || "$r" == "S" ]]; then
+                        DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io \
+                            && systemctl enable --now docker 2>/dev/null
+                    fi
+                fi
+                bash "$GCP_DIR/build-service-ssh.sh" ;;
+            2) bash "$GCP_DIR/edit-service-ssh.sh" ;;
+            3) bash "$GCP_DIR/remove-service-ssh.sh" ;;
+            4) bash "$GCP_DIR/fix-423-too-many-requests.sh" ;;
+            5) bash "$GCP_DIR/ssh-manager.sh" ;;
+            6) bash "$GCP_DIR/install-ssh-manager.sh" ;;
+            7) gcloud init; gcp_cuenta || true ;;
+            8) gcp_guia_cloud_shell ;;
+            0) break ;; *) err "Opción no válida." ;;
+        esac
+        pause
+    done
+}
+
 submenu_herramientas() {
     while true; do
         render_submenu magenta "HERRAMIENTAS" \
@@ -7461,7 +7600,8 @@ submenu_herramientas() {
             "8) Auto iniciar el panel al entrar" \
             "9) Reiniciar el VPS" \
             "10) Pasar la VPS a root (contraseña)" \
-            "11) Limpiar VPS (borrar instalaciones anteriores)"
+            "11) Limpiar VPS (borrar instalaciones anteriores)" \
+            "12) GCP Cloud Run (dominio run.app)"
         read -rp "Elige: " op
         case "$op" in
             1) tool_puertos ;;
@@ -7475,6 +7615,7 @@ submenu_herramientas() {
             9) read -rp "¿Reiniciar el VPS ahora? [s/N]: " r; [[ "$r" == "s" ]] && reboot ;;
             10) tool_root ;;
             11) tool_limpiar_vps ;;
+            12) tool_gcp_cloudrun ;;
             0) break ;; *) err "Opción no válida." ;;
         esac
         pause
