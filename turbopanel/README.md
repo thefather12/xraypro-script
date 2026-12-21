@@ -28,3 +28,12 @@ antes de darlo por bueno.
 
 Manual (root, Ubuntu/Debian): `bash install.sh [puerto]` (defecto 8081).
 Primera entrada: crear el administrador en la web.
+
+## v4
+- Botón «Copiar link» VLESS/VMess/Trojan/SS/TUIC/Hysteria2 por usuario (con
+  fallback para navegador en HTTP) y «Copiar UUID».
+- Campo «UUID de la app (pegar)» al crear/editar usuario V2Ray: pega el UUID
+  que establece TURBO-VPN (validado, sin duplicados) o vacío = generar uno.
+- Menús adaptados a teléfono: secciones Principal/Usuarios/Servidor/Sistema,
+  chips horizontales con la pantalla actual marcada, submenús por sección y
+  botones grandes tocables.

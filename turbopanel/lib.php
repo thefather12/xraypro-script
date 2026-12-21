@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v3 — panel propio para XRAYPRO / TURBO-VPN. Sin ionCube, sin licencia, sin llamadas externas.
+// TURBO PANEL v4 — panel propio para XRAYPRO / TURBO-VPN. Sin ionCube, sin licencia, sin llamadas externas.
 declare(strict_types=1);
 
 function tp_db(): PDO {
@@ -68,6 +68,14 @@ function tp_checkuser(string $uuid): array {
     return ['days' => tp_days_left($row['end_date'] ?: null, $row['status'])];
 }
 function tp_e($v): string { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); }
+function tp_valid_uuid(string $u): bool {
+    return (bool)preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', trim($u));
+}
+function tp_uuid_taken(string $u, int $exceptId = 0): bool {
+    $st = tp_db()->prepare("SELECT COUNT(*) c FROM users WHERE lower(uuid)=? AND id<>?");
+    $st->execute([strtolower(trim($u)), $exceptId]);
+    return (int)$st->fetch()['c'] > 0;
+}
 function tp_uuid(): string {
     $d = random_bytes(16); $d[6] = chr((ord($d[6]) & 0x0f) | 0x40); $d[8] = chr((ord($d[8]) & 0x3f) | 0x80);
     return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($d), 4));

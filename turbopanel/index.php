@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v2 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
+// TURBO PANEL v4 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
 require __DIR__ . '/lib.php';
 
 function tp_ib_field($label,$inner){ echo '<label class="ibfield"><span>'.tp_e($label).'</span>'.$inner.'</label>'; }
@@ -41,6 +41,8 @@ function tp_user_form($csrf,$kind,$u=null){
  if(!$edit) tp_ib_field('Usuario','<input name="username" placeholder="usuario" required>');
  if($kind==='ssh') tp_ib_field($edit?'Nueva contraseña':'Contraseña','<input name="password" placeholder="'.($edit?'nueva clave (opcional)':'contraseña').'">');
  else {
+   tp_ib_field('UUID de la app (pegar)','<input name="uuid" placeholder="'.($edit?'UUID de TURBO-VPN':'pega el UUID de TURBO-VPN o vacío = generar uno').'" value="'.tp_e($v('uuid')).'" autocomplete="off" autocapitalize="none" spellcheck="false">');
+   echo '<p><small>'.($edit?'Este es el UUID que establece la aplicación: pega el de TURBO-VPN para activarlo aquí. Días, GB y estado se conservan.':'Vacío = el panel genera un UUID automático. Si pegas el UUID que muestra TURBO-VPN, ese equipo queda activado con este usuario.').'</small></p>';
    tp_ib_field('Protocolo',tp_ib_select('protocol',['vless'=>'VLESS','vmess'=>'VMess','trojan'=>'Trojan','shadowsocks'=>'Shadowsocks','tuic'=>'TUIC','hysteria2'=>'Hysteria2'],$v('protocol','vless')));
    tp_ib_field('Puerto','<input name="port" type="number" placeholder="puerto" value="'.tp_e($v('port')).'">');
    { $opts=['0'=>'— sin inbound —']; foreach(tp_inbounds() as $ib) $opts[(string)$ib['id']]=$ib['tag'].' '.strtoupper($ib['protocol']).' :'.$ib['port'].(in_array($ib['protocol'],['tuic','hysteria2'],true)?' UDP':'');
@@ -136,13 +138,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                     $start = max(1, (int)($_POST['start'] ?? 1));
                     for ($i = 0; $i < $count; $i++) $names[] = $prefix . ($start + $i);
                 } else $names[] = strtolower(trim($_POST['username'] ?? ''));
+                $pastedUuid = strtolower(trim($_POST['uuid'] ?? ''));
+                if ($act === 'create' && $kind === 'uuid' && $pastedUuid !== '') {
+                    if (!tp_valid_uuid($pastedUuid)) { flash('UUID de la app inválido: pega el UUID completo de TURBO-VPN o déjalo vacío para generar uno.'); back('singbox'); }
+                    if (tp_uuid_taken($pastedUuid)) { flash('Ese UUID ya está en otro usuario: no se creó. Edita ese usuario o pega otro UUID.'); back('singbox'); }
+                }
                 foreach ($names as $name) {
                     if (!valid_name($name)) continue;
                     $pass = $_POST['password'] ?? '';
                     if ($pass === '') $pass = substr(bin2hex(random_bytes(6)), 0, (int)($_POST['pass_len'] ?? 8));
                     try {
                         $db->prepare("INSERT INTO users(kind,username,password,uuid,end_date,gb_limit,email,phone,description,limit_conn,protocol,port,start_on_connect,valid_days,inbound_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-                           ->execute([$kind, $name, $pass, $kind === 'uuid' ? tp_uuid() : '', $end,
+                           ->execute([$kind, $name, $pass, $kind === 'uuid' ? (($act === 'create' && $pastedUuid !== '') ? $pastedUuid : tp_uuid()) : '', $end,
                                max(0,(int)($_POST['gb'] ?? 0)), trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''),
                                trim($_POST['description'] ?? ''), max(1,(int)($_POST['limit_conn'] ?? 1)),
                                $_POST['protocol'] ?? 'vless', (int)($_POST['port'] ?? 0), $startOn, $days, (int)($_POST['inbound_id'] ?? 0)]);
@@ -155,9 +162,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
             case 'edit': {
                 $st = $db->prepare("SELECT * FROM users WHERE id=?"); $st->execute([$id]); $u = $st->fetch();
                 if ($u) {
+                    $newUuid = $u['uuid'];
+                    if (($u['kind'] ?? '') === 'uuid' && isset($_POST['uuid'])) {
+                        $cand = strtolower(trim($_POST['uuid']));
+                        if ($cand === '') { flash('El UUID no puede quedar vacío: pega el UUID de la app o usa «Nuevo UUID».'); back('singbox'); }
+                        if (!tp_valid_uuid($cand)) { flash('UUID de la app inválido: no se guardó nada. Pega el UUID completo de TURBO-VPN.'); back('singbox'); }
+                        if (tp_uuid_taken($cand, $id)) { flash('Ese UUID ya está en otro usuario: no se guardó nada.'); back('singbox'); }
+                        $newUuid = $cand;
+                    }
                     $pass = ($_POST['password'] ?? '') !== '' ? $_POST['password'] : $u['password'];
-                    $db->prepare("UPDATE users SET password=?,email=?,phone=?,description=?,limit_conn=?,gb_limit=?,end_date=?,protocol=?,port=?,status=?,inbound_id=? WHERE id=?")
-                       ->execute([$pass, trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''), trim($_POST['description'] ?? ''),
+                    $db->prepare("UPDATE users SET password=?,uuid=?,email=?,phone=?,description=?,limit_conn=?,gb_limit=?,end_date=?,protocol=?,port=?,status=?,inbound_id=? WHERE id=?")
+                       ->execute([$pass, $newUuid, trim($_POST['email'] ?? ''), trim($_POST['phone'] ?? ''), trim($_POST['description'] ?? ''),
                            max(1,(int)($_POST['limit_conn'] ?? 1)), max(0,(int)($_POST['gb'] ?? 0)), $_POST['end_date'] ?? '',
                            $_POST['protocol'] ?? $u['protocol'], (int)($_POST['port'] ?? 0),
                            ($_POST['status'] ?? 'active') === 'active' ? 'active' : 'disabled', (int)($_POST['inbound_id'] ?? $u['inbound_id'] ?? 0), $id]);
@@ -351,7 +366,16 @@ body.light .ibfield input,body.light .ibfield select{background:#fff}
 .syncpill{display:block;background:#123524;border:1px solid #1f6b45;color:#5eeaa0;border-radius:12px;padding:11px 14px;font-weight:700;margin:10px 0}
 td .ibform{width:min(520px,86vw)}
 .ibwrap{overflow-x:auto}
-@media(max-width:760px){.layout{display:block}.side{width:auto;height:auto;position:static}.side a{display:inline-block}}
+button,input,select,summary{min-height:44px}.copybtn{font-size:15px;padding:11px 16px;border-radius:12px;margin:6px 4px 2px 0}
+.side a{min-height:48px;display:flex;align-items:center;font-size:16px}.side a.on{background:#f5c542;color:#111;font-weight:800}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.tabs a{min-height:44px;display:inline-flex;align-items:center;font-size:15px}
+.submenu a{background:rgba(245,197,66,.10);border-color:rgba(245,197,66,.45);color:#ffd97a;font-weight:700}
+.card{overflow-x:auto}details summary{padding:10px 4px;font-size:17px}
+@media(max-width:760px){.layout{display:block}.side{width:auto;height:auto;position:sticky;top:0;z-index:20;padding:12px;border-right:0;border-bottom:1px solid #26334a}
+.side .logo{font-size:20px}.side p{margin:2px 0 8px}.mainnav{display:flex;overflow-x:auto;gap:6px;padding-bottom:6px;-webkit-overflow-scrolling:touch}
+.mainnav .grp{display:none}.mainnav a{flex:0 0 auto;border:1px solid #33415c;border-radius:999px;padding:11px 15px;margin:0;white-space:nowrap}
+.side .grp{margin:10px 6px 4px}main{padding:14px}.card{padding:14px;border-radius:16px}
+table{min-width:680px}td,th{font-size:15px;padding:10px 8px}.top h2{font-size:22px}}
 </style></head><body>
 <?php if (!$hasAdmin || empty($_SESSION['admin'])): ?>
 <div style="max-width:440px;margin:8vh auto" class="card">
@@ -365,10 +389,11 @@ td .ibform{width:min(520px,86vw)}
 <input name="username" placeholder="Usuario" required style="width:100%"><input name="password" type="password" placeholder="Contraseña" required style="width:100%"><button style="width:100%">Entrar</button></form>
 <?php endif; ?></div>
 <?php else:
-$menu = ['dashboard'=>'📊 Panel','users'=>'👤 Usuarios SSH','singbox'=>'🧩 Usuarios sing-box / V2Ray','inbounds'=>'🔌 Inbounds','online'=>'🟢 En línea','filtering'=>'🛡️ Estado de filtrado','managers'=>'👑 Administradores','settings'=>'⚙️ Ajustes','documents'=>'📄 Documentos'];
+$menu = ['dashboard'=>'📊 Panel','users'=>'👤 Usuarios SSH','singbox'=>'🧩 Usuarios V2Ray / UUID','inbounds'=>'🔌 Inbounds','online'=>'🟢 En línea','filtering'=>'🛡️ Estado de filtrado','managers'=>'👑 Administradores','settings'=>'⚙️ Ajustes','documents'=>'📄 Documentos'];
+$menuGroups = ['Principal'=>['dashboard'],'Usuarios'=>['users','singbox','inbounds'],'Servidor'=>['online','filtering'],'Sistema'=>['managers','settings','documents']];
 ?>
 <div class="layout"><aside class="side"><div class="logo">⚡ TURBO PANEL</div><p style="color:#8fa3bd"><?=tp_e($_SESSION['admin'])?></p>
-<?php foreach ($menu as $k=>$label): ?><a class="<?=$page===$k?'on':''?>" href="/?page=<?=$k?>"><?=$label?></a><?php endforeach; ?>
+<nav class="mainnav"><?php foreach ($menuGroups as $grp=>$keys): ?><div class="grp"><?=$grp?></div><?php foreach ($keys as $k): ?><a class="<?=$page===$k?'on':''?>" <?=$page===$k?'aria-current="page"':''?> href="/?page=<?=$k?>"><?=$menu[$k]?></a><?php endforeach; endforeach; ?></nav>
 <div class="grp">Exportar</div><a href="/export/xray">Clientes Xray JSON</a><a href="/export/singbox">Usuarios sing-box JSON</a>
 <form method="post" onsubmit="return confirm('¿Reiniciar el servidor?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reboot"><button class="ghost">↻ Reiniciar servidor</button></form>
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="logout"><button>Salir</button></form>
@@ -412,9 +437,10 @@ $host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
 <select name="sort"><?php foreach (['all'=>'Todos','activo'=>'Activos','desactivado'=>'Desactivados','vencido'=>'Vencidos','tráfico agotado'=>'Tráfico agotado'] as $k=>$v): ?>
 <option value="<?=$k?>" <?=$sort===$k?'selected':''?>><?=$v?></option><?php endforeach; ?></select><button>Buscar</button></form>
 
-<details open><summary>➕ Nuevo usuario <?=$kind==='uuid'?'sing-box / V2Ray':'SSH'?></summary><?php tp_user_form($csrf,$kind); ?></details>
+<div class="tabs submenu"><a href="#nuevo">➕ Nuevo usuario</a><a href="#lote">👥 Crear en lote</a><a href="#lista">📋 Lista<?=$kind==='uuid'?' · Copiar link / UUID':''?></a></div>
+<details open id="nuevo"><summary>➕ Nuevo usuario <?=$kind==='uuid'?'V2Ray / UUID':'SSH'?></summary><?php tp_user_form($csrf,$kind); ?></details>
 
-<details><summary>👥 Crear en lote</summary>
+<details id="lote"><summary>👥 Crear en lote</summary>
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="bulk"><input type="hidden" name="kind" value="<?=$kind?>">
 <input name="count" type="number" value="10" min="1" max="200" title="cantidad">
 <input name="prefix" placeholder="prefijo" value="user"><input name="start" type="number" value="1" title="número inicial">
@@ -424,7 +450,7 @@ $host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
 </div>
 
 <form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="kind" value="<?=$kind?>">
-<div class="card"><b>Acciones en lote:</b>
+<div class="card" id="lista"><b>Acciones en lote:</b>
 <input name="days" type="number" value="30" style="width:70px">
 <button name="action" value="renew_bulk">Renovar seleccionados</button>
 <button name="action" value="delete_bulk" onclick="return confirm('¿Borrar seleccionados?')">Borrar seleccionados</button>
@@ -436,9 +462,10 @@ $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
                        : ('ssh://' . $u['username'] . '@' . $host . ':' . tp_setting('ssh_port','22')); ?>
 <tr><td><input type="checkbox" name="ids[]" value="<?=$u['id']?>"></td>
 <td><b><?=tp_e($u['username'])?></b><br><small><?=tp_e($u['description'])?></small></td>
-<td><?php if ($kind==='uuid'): ?><?=tp_e(strtoupper($u['protocol']))?> · puerto <?=$u['port']?:'-'?><br><code><?=tp_e($u['uuid'])?></code>
+<td><?php if ($kind==='uuid'): ?><?=tp_e(strtoupper($ibRow['protocol'] ?? $u['protocol']))?> · puerto <?=($ibRow['port'] ?? $u['port'])?:'-'?><br><code><?=tp_e($u['uuid'])?></code>
 <?php else: ?><code><?=tp_e($u['password'])?></code><?php endif; ?>
-<br><button type="button" class="ghost" onclick="navigator.clipboard.writeText(<?=json_encode($link)?>);this.textContent='¡Copiado!'">Copiar enlace</button></td>
+<br><button type="button" class="copybtn" onclick="tpCopy(this,<?=json_encode($link)?>)">📋 Copiar link<?=$kind==='uuid'?' '.tp_e(strtoupper($ibRow['protocol'] ?? $u['protocol'])):''?></button>
+<?php if ($kind==='uuid'): ?><button type="button" class="ghost copybtn" onclick="tpCopy(this,<?=json_encode($u['uuid'])?>)">Copiar UUID</button><?php endif; ?></td>
 <td><?=round((float)$u['traffic_used'],2)?> / <?=$u['gb_limit']?:'∞'?> GB</td><td><?=$u['limit_conn']?></td>
 <td><?=tp_e($u['email'])?><br><?=tp_e($u['phone'])?></td><td><?=$u['end_date']?$d:'∞'?></td>
 <td><?=tp_e(substr((string)$u['created_at'],0,10))?></td><td><?=tp_e($u['end_date']?:'sin vencimiento')?></td>
@@ -455,7 +482,8 @@ $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
 
 <?php elseif ($page === 'inbounds'): $ibs = tp_inbounds(); $addr = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor'); $addr = explode(':', $addr)[0]; ?>
 <div class="card"><p class="syncpill">✓ Sincronización con Xray: <b><?=tp_e(tp_setting('xray_sync','pendiente: el cron de root aplica en ≤1 min'))?></b><br>✓ TUIC/Hysteria2 (sing-box): <b><?=tp_e(tp_setting('singbox_sync','pendiente: el cron de root aplica en ≤1 min'))?></b></p>
-<details open><summary>➕ Nuevo inbound</summary><?php tp_ib_form($csrf); ?></details>
+<div class="tabs submenu"><a href="#nuevo-ib">➕ Nuevo inbound</a><a href="#lista-ib">📋 Lista de inbounds</a><a href="/?page=singbox">🧩 Usuarios V2Ray / UUID</a></div>
+<details open id="nuevo-ib"><summary>➕ Nuevo inbound</summary><?php tp_ib_form($csrf); ?></details><div id="lista-ib"></div>
 <table><tr><th>Nombre</th><th>Protocolo</th><th>Puerto</th><th>Red / Seguridad</th><th>Host / Path</th><th>Usuarios</th><th>Estado</th><th>Acciones</th></tr>
 <?php foreach ($ibs as $ib): $n = $db->prepare("SELECT COUNT(*) c FROM users WHERE inbound_id=?"); $n->execute([$ib['id']]); ?>
 <tr><td><b><?=tp_e($ib['tag'])?></b></td><td><?=strtoupper(tp_e($ib['protocol']))?></td><td><?=$ib['port']?><?=in_array($ib['protocol'],['tuic','hysteria2'],true)?' UDP':''?></td>
@@ -502,7 +530,7 @@ $ports = @shell_exec("ss -tln 2>/dev/null | awk 'NR>1{print \$4}' | head -30") ?
 
 <?php elseif ($page === 'documents'): ?>
 <div class="card"><h3>Documentos / ayuda</h3>
-<p><b>TURBO PANEL v2</b> — mismas pantallas que XPanel, código propio.</p>
+<p><b>TURBO PANEL v4</b> — mismas pantallas que XPanel, código propio.</p>
 <ul>
 <li><b>Panel:</b> CPU, RAM, disco, usuarios activos/vencidos, en línea y mayor uso.</li>
 <li><b>Usuarios SSH:</b> crear, lote, editar, renovar, activar/desactivar, reiniciar tráfico, borrar, buscar y filtrar.</li>
@@ -625,4 +653,20 @@ $files = array_values(array_filter(scandir($dir) ?: [], fn($f)=>str_ends_with($f
 <?php endif; ?>
 </main></div>
 <?php endif; ?>
+<script>
+function tpCopy(btn,text){
+  var old=btn.textContent;
+  function done(ok){btn.textContent=ok?'¡Copiado!':'Toca y mantén para copiar';setTimeout(function(){btn.textContent=old;},1800);}
+  function fallback(){
+    var ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');
+    ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
+    ta.focus();ta.select();ta.setSelectionRange(0,text.length);
+    var ok=false;try{ok=document.execCommand('copy');}catch(e){}
+    document.body.removeChild(ta);done(ok);
+  }
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(function(){done(true);},fallback);}
+  else fallback();
+}
+var cur=document.querySelector('.mainnav a.on');if(cur&&cur.scrollIntoView)cur.scrollIntoView({inline:'center',block:'nearest'});
+</script>
 </body></html>
