@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.54"
+XRAYPRO_VERSION="5.55"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -3988,7 +3988,7 @@ Solo acepta destinos locales (127.0.0.1/localhost).
 """
 import socket, select, sys, threading
 
-LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+LISTEN_PORTS = [int(x) for x in (sys.argv[1] if len(sys.argv)>1 else "80").split(",") if x.strip().isdigit()]
 LOCAL_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 22
 CODE = sys.argv[3] if len(sys.argv) > 3 else "200"
 TEXT = sys.argv[4] if len(sys.argv) > 4 else "XRAYPRO"
@@ -4103,15 +4103,21 @@ def handle(client, addr):
                 s.close()
 
 
-def main():
+def escucha(puerto):
     srv = socket.socket(socket.AF_INET)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", LISTEN_PORT))
+    srv.bind(("0.0.0.0", puerto))
     srv.listen(200)
-    print(f"Proxy Python escuchando en {LISTEN_PORT} -> {DEFAULT_HOST}", flush=True)
+    print(f"Proxy Python escuchando en {puerto} -> {DEFAULT_HOST}", flush=True)
     while True:
         c, addr = srv.accept()
         threading.Thread(target=handle, args=(c, addr), daemon=True).start()
+
+
+def main():
+    for puerto in LISTEN_PORTS:
+        threading.Thread(target=escucha, args=(puerto,), daemon=True).start()
+    threading.Event().wait()
 
 
 if __name__ == "__main__":
@@ -5993,7 +5999,7 @@ Solo acepta destinos locales (127.0.0.1/localhost).
 """
 import socket, select, sys, threading
 
-LISTEN_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
+LISTEN_PORTS = [int(x) for x in (sys.argv[1] if len(sys.argv)>1 else "80").split(",") if x.strip().isdigit()]
 LOCAL_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 22
 CODE = sys.argv[3] if len(sys.argv) > 3 else "200"
 TEXT = sys.argv[4] if len(sys.argv) > 4 else "XRAYPRO"
@@ -6068,15 +6074,21 @@ def handle(client, addr):
                 s.close()
 
 
-def main():
+def escucha(puerto):
     srv = socket.socket(socket.AF_INET)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", LISTEN_PORT))
+    srv.bind(("0.0.0.0", puerto))
     srv.listen(200)
-    print(f"Proxy Python escuchando en {LISTEN_PORT} -> {DEFAULT_HOST}", flush=True)
+    print(f"Proxy Python escuchando en {puerto} -> {DEFAULT_HOST}", flush=True)
     while True:
         c, addr = srv.accept()
         threading.Thread(target=handle, args=(c, addr), daemon=True).start()
+
+
+def main():
+    for puerto in LISTEN_PORTS:
+        threading.Thread(target=escucha, args=(puerto,), daemon=True).start()
+    threading.Event().wait()
 
 
 if __name__ == "__main__":
@@ -6085,16 +6097,60 @@ PYEOF
     chmod +x "$BASE_DIR/pyproxy.py"
 }
 
+ws_apply() {  # lista localp codigo texto: escribe unidad y arranca
+    local lista="$1" localp="$2" codigo="$3" texto="$4"
+    ssh_ports_set ws "$lista"; ssh_svc_set ws enabled True
+    python3 - "$DATA_FILE" "$localp" "$codigo" "$texto" <<'PYEOF2'
+import json, sys
+f, localp, codigo, texto = sys.argv[1:5]
+d = json.load(open(f)); s = d["ssh"]["services"]["ws"]
+s["localPort"] = int(localp); s["httpCode"] = codigo; s["httpText"] = texto
+json.dump(d, open(f, "w"), indent=2)
+PYEOF2
+    write_pyproxy
+    cat > /etc/systemd/system/xraypro-ws.service <<EOF
+[Unit]
+Description=XRAYPRO WebSocket -> SSH
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 $BASE_DIR/pyproxy.py $lista $localp $codigo "$texto"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable xraypro-ws >/dev/null 2>&1
+    systemctl reset-failed xraypro-ws 2>/dev/null || true
+    systemctl restart xraypro-ws 2>/dev/null || true
+    local p
+    for p in $(echo "$lista" | tr ',' ' '); do ssh_fw_open "$p" tcp; done
+    sleep 1
+    if systemctl is-active --quiet xraypro-ws; then
+        ok "WebSocket activo: $lista -> 127.0.0.1:$localp (respuesta $codigo $texto)"
+        return 0
+    fi
+    err "El WebSocket no arrancó. Registro:"
+    journalctl -u xraypro-ws -n 8 --no-pager 2>/dev/null | tail -8
+    return 1
+}
+
 setup_ws() {
-    # Proxy Python estilo VPSSV: puerto escucha, puerto local, respuesta HTTP
-    local puerto=""
+    # Proxy Python estilo VPSSV: uno o varios puertos (ej. 8880,80),
+    # todos -> mismo SSH local. El 8880 de GCP convive con el 80.
+    local actual; actual="$(ssh_ports_get ws)"
+    [[ -z "$actual" || "$actual" == "0" ]] && actual="8880,80"
+    local lista=""
     while true; do
-        read -rp "Puerto WebSocket [80]: " puerto
-        puerto="${puerto:-80}"
-        if ! [[ "$puerto" =~ ^[0-9]+$ ]]; then
-            err "Puerto no válido."; continue
-        fi
-        proto_validar_puertos ws "$puerto" || continue
+        echo "  Puertos separados por coma. Ej: 8880,80 (ambos -> SSH)."
+        echo "  Ojo: si el 80 lo ocupa nginx/panel, se avisa y no se toca nada."
+        read -rp "Puertos WebSocket [$actual]: " lista
+        lista="${lista:-$actual}"; lista="$(echo "$lista" | tr -d ' ')"
+        proto_validar_puertos ws "$lista" || continue
         break
     done
     local localp=""
@@ -6107,43 +6163,39 @@ setup_ws() {
         err "Ese puerto local no existe o no tiene servicio escuchando."
     done
     local codigo texto
-    read -rp "Respuesta HTTP (101|200|300) [200]: " codigo; codigo="${codigo:-200}"
+    read -rp "Respuesta HTTP (101|200|300) [101]: " codigo; codigo="${codigo:-101}"
     read -rp "Texto de estado [XRAYPRO]: " texto; texto="${texto:-XRAYPRO}"
-    ssh_ports_set ws "$puerto"; ssh_svc_set ws enabled True
-    python3 - "$DATA_FILE" "$localp" "$codigo" "$texto" <<'PY'
-import json, sys
-f, localp, codigo, texto = sys.argv[1:5]
-d = json.load(open(f)); s = d["ssh"]["services"]["ws"]
-s["localPort"] = int(localp); s["httpCode"] = codigo; s["httpText"] = texto
-json.dump(d, open(f, "w"), indent=2)
-PY
-    write_pyproxy
-    cat > /etc/systemd/system/xraypro-ws.service <<EOF
-[Unit]
-Description=XRAYPRO WebSocket -> SSH
-After=network.target
-StartLimitIntervalSec=0
+    ws_apply "$lista" "$localp" "$codigo" "$texto"
+}
 
-[Service]
-User=root
-ExecStart=/usr/bin/python3 $BASE_DIR/pyproxy.py $puerto $localp $codigo "$texto"
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-    systemctl enable xraypro-ws >/dev/null 2>&1
-    systemctl reset-failed xraypro-ws 2>/dev/null || true
-    systemctl restart xraypro-ws 2>/dev/null || true
-    ssh_fw_open "$puerto" tcp
-    sleep 1
-    if systemctl is-active --quiet xraypro-ws; then
-        ok "WebSocket activo: $puerto -> 127.0.0.1:$localp (respuesta $codigo $texto)"
+ws_add_puerto80() {
+    # Segundo WebSocket en el 80 SIN tocar el/los puertos actuales
+    # (ej. 8880 de GCP sigue igual). Si el 80 está ocupado por
+    # nginx/panel/otro, avisa quién es y no mata ni mueve nada.
+    local actuales; actuales="$(ssh_ports_get ws)"
+    if [[ ",$actuales," == *",80,"* ]]; then
+        ok "El WebSocket ya escucha en el 80 (puertos: $actuales)."
+        return
+    fi
+    local ocupante; ocupante="$(proto_escuchando 80 tcp)"
+    if [[ -n "$ocupante" ]]; then
+        err "El puerto 80 ya está ocupado, no se toca nada:"
+        echo "  $ocupante"
+        echo "  Suele ser nginx del panel/XPanel. Libéralo tú o usa otro puerto."
+        return
+    fi
+    local lista="80"
+    [[ -n "$actuales" && "$actuales" != "0" ]] && lista="$actuales,80"
+    proto_validar_puertos ws "$lista" || return
+    local localp codigo texto
+    localp="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['services']['ws'].get('localPort',22))" 2>/dev/null || echo 22)"
+    codigo="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['services']['ws'].get('httpCode','101'))" 2>/dev/null || echo 101)"
+    texto="$(python3 -c "import json;print(json.load(open('$DATA_FILE'))['ssh']['services']['ws'].get('httpText','XRAYPRO'))" 2>/dev/null || echo XRAYPRO)"
+    if ws_apply "$lista" "$localp" "$codigo" "$texto"; then
+        ok "Segundo WebSocket en el 80 listo. Puertos: $lista -> SSH $localp"
     else
-        err "El WebSocket no arrancó. Registro:"
-        journalctl -u xraypro-ws -n 8 --no-pager 2>/dev/null | tail -8
+        warn "Revirtiendo a los puertos anteriores: $actuales"
+        ws_apply "$actuales" "$localp" "$codigo" "$texto"
     fi
 }
 
@@ -6456,6 +6508,8 @@ for o in ["1) Configurar / instalar", "2) Editar puertos", "3) Encender",
     print(f"{CYAN}│{OFF}  {WHITE}{o}{OFF}")
 if clave == "openvpn":
     print(f"{CYAN}│{OFF}  {WHITE}6) Generar cliente .ovpn{OFF}")
+if clave == "ws":
+    print(f"{CYAN}│{OFF}  {WHITE}6) Agregar segundo WebSocket en el 80 (sin tocar el 8880){OFF}")
 if clave == "stunnel":
     print(f"{CYAN}│{OFF}  {WHITE}6) Agregar puerto SSL{OFF}")
     print(f"{CYAN}│{OFF}  {WHITE}7) SSL+PyDirect (443 -> Python/WS){OFF}")
@@ -6488,7 +6542,7 @@ PYEOF
                 ok "$nombre apagado. Su puerto queda libre para otro protocolo."
                 ;;
             5) ssh_proto_estado "$clave" "$nombre" "$unit" ;;
-            6) [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && stunnel_add_port
+            6) [[ "$clave" == "ws" ]] && ws_add_puerto80; [[ "$clave" == "openvpn" ]] && openvpn_cliente; [[ "$clave" == "stunnel" ]] && stunnel_add_port
                [[ "$clave" == "tuic" || "$clave" == "hysteria" ]] && sb_user_create "$clave" ;;
             7) [[ "$clave" == "stunnel" ]] && stunnel_pydirect
                [[ "$clave" == "tuic" || "$clave" == "hysteria" ]] && sb_user_list "$clave" ;;
