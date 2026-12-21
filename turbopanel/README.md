@@ -37,3 +37,13 @@ Primera entrada: crear el administrador en la web.
 - Menús adaptados a teléfono: secciones Principal/Usuarios/Servidor/Sistema,
   chips horizontales con la pantalla actual marcada, submenús por sección y
   botones grandes tocables.
+
+## v5
+- Copiar link corregido en teléfono/HTTP: el enlace va en `data-copy` (antes
+  las comillas del JSON rompían el `onclick` y el botón quedaba muerto),
+  con aviso «¡Copiado!» y plan B visible «Cópialo de aquí» con el enlace
+  seleccionado si el portapapeles automático falla.
+- Menú izquierdo oculto en teléfono: hamburguesa ☰ abre cajón, se cierra al
+  elegir sección o tocar fuera. En escritorio lateral normal.
+- Usuarios SSH/V2Ray en tarjetas (sin tabla aplastada) y acciones en lote
+  en tarjeta ordenada con botones grandes.

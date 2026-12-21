@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v4 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
+// TURBO PANEL v5 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
 require __DIR__ . '/lib.php';
 
 function tp_ib_field($label,$inner){ echo '<label class="ibfield"><span>'.tp_e($label).'</span>'.$inner.'</label>'; }
@@ -371,11 +371,53 @@ button,input,select,summary{min-height:44px}.copybtn{font-size:15px;padding:11px
 .tabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.tabs a{min-height:44px;display:inline-flex;align-items:center;font-size:15px}
 .submenu a{background:rgba(245,197,66,.10);border-color:rgba(245,197,66,.45);color:#ffd97a;font-weight:700}
 .card{overflow-x:auto}details summary{padding:10px 4px;font-size:17px}
-@media(max-width:760px){.layout{display:block}.side{width:auto;height:auto;position:sticky;top:0;z-index:20;padding:12px;border-right:0;border-bottom:1px solid #26334a}
-.side .logo{font-size:20px}.side p{margin:2px 0 8px}.mainnav{display:flex;overflow-x:auto;gap:6px;padding-bottom:6px;-webkit-overflow-scrolling:touch}
-.mainnav .grp{display:none}.mainnav a{flex:0 0 auto;border:1px solid #33415c;border-radius:999px;padding:11px 15px;margin:0;white-space:nowrap}
-.side .grp{margin:10px 6px 4px}main{padding:14px}.card{padding:14px;border-radius:16px}
-table{min-width:680px}td,th{font-size:15px;padding:10px 8px}.top h2{font-size:22px}}
+/* v5: usuarios en tarjetas, acciones en lote ordenadas, copiar con plan B */
+.bulkbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.bulkbar .bulkdays{display:flex;align-items:center;gap:6px;font-weight:700}
+.bulkbar input[name=days]{width:76px;margin:0}
+.bulkbar button{flex:1 1 150px;padding:12px 14px;border-radius:12px;white-space:normal}
+.usergrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin-top:12px}
+.ucard{background:#101827;border:1px solid #2b3a55;border-radius:18px;padding:16px;min-width:0}
+body.light .ucard{background:#fff}
+.ucard .uhead{display:flex;align-items:center;gap:10px}
+.ucard .uhead input[type=checkbox]{width:24px;height:24px;margin:0;flex:0 0 auto}
+.ucard .uname{font-size:19px;font-weight:800;overflow-wrap:anywhere}
+.ucard .udesc{color:#8fa3bd;font-size:13px;overflow-wrap:anywhere}
+.pill{margin-left:auto;flex:0 0 auto;padding:5px 11px;border-radius:999px;font-size:13px;font-weight:800;background:rgba(123,228,149,.15);color:#7be495}
+.pill.off{background:rgba(255,123,123,.15);color:#ff7b7b}
+.umeta{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;margin:12px 0}
+.umeta div{min-width:0}.umeta span{display:block;color:#8fa3bd;font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.05em}
+.umeta b{font-size:15px;overflow-wrap:anywhere}.umeta code{font-size:13px;overflow-wrap:anywhere}
+.ubtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.ubtns button{flex:1 1 130px;padding:12px 10px;border-radius:12px;font-size:15px;white-space:normal;margin:0}
+.ubtns form{flex:1 1 130px;display:flex}.ubtns form button{flex:1}
+.ubtns details{flex:1 1 100%;margin:0}.ubtns details summary{padding:12px 4px}
+.copybtn{min-height:48px}
+#tpToast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(20px);background:#17351f;color:#c9f5d2;border:1px solid #1f6b45;padding:13px 20px;border-radius:14px;font-weight:800;font-size:16px;opacity:0;pointer-events:none;transition:.25s;z-index:200;max-width:92vw;text-align:center}
+#tpToast.show{opacity:1;transform:translateX(-50%)}
+#tpCopyBox{position:fixed;inset:0;background:rgba(4,8,15,.72);z-index:190;display:none;align-items:flex-end;justify-content:center}
+#tpCopyBox.show{display:flex}
+#tpCopyBox .sheet{background:#101827;border:1px solid #2b3a55;border-radius:20px 20px 0 0;padding:18px;width:min(560px,100vw)}
+#tpCopyBox h3{color:#f5c542;margin:0 0 6px}#tpCopyBox p{margin:0 0 10px;color:#c7d3e6}
+#tpCopyText{width:100%;min-height:92px;margin:0;font-size:15px;overflow-wrap:anywhere}
+#tpCopyBox .row{display:flex;gap:8px;margin-top:12px}#tpCopyBox .row button{flex:1;padding:13px;border-radius:12px;margin:0}
+.topbar{display:none}
+#navOverlay{display:none}
+@media(max-width:1024px){
+.layout{display:block}
+.topbar{display:flex;align-items:center;gap:12px;position:sticky;top:0;z-index:60;background:#101827;border-bottom:1px solid #26334a;padding:10px 14px}
+body.light .topbar{background:#fff}
+.topbar .logo{font-size:19px}
+#navBtn{width:48px;height:48px;border-radius:12px;font-size:22px;padding:0;margin:0;flex:0 0 auto}
+.side{position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);height:100dvh;z-index:100;transform:translateX(-105%);transition:transform .25s ease;overflow-y:auto;box-shadow:0 0 40px rgba(0,0,0,.55)}
+body.nav-open .side{transform:translateX(0)}
+#navOverlay{display:block;position:fixed;inset:0;background:rgba(4,8,15,.6);z-index:90;opacity:0;pointer-events:none;transition:opacity .25s}
+body.nav-open #navOverlay{opacity:1;pointer-events:auto}
+main{padding:14px}.card{padding:14px;border-radius:16px;overflow-x:visible}
+.usergrid{grid-template-columns:1fr}
+table{min-width:640px}td,th{font-size:15px;padding:10px 8px}.top h2{font-size:22px}
+.bulkbar button{flex:1 1 100%}
+}
 </style></head><body>
 <?php if (!$hasAdmin || empty($_SESSION['admin'])): ?>
 <div style="max-width:440px;margin:8vh auto" class="card">
@@ -392,7 +434,9 @@ table{min-width:680px}td,th{font-size:15px;padding:10px 8px}.top h2{font-size:22
 $menu = ['dashboard'=>'📊 Panel','users'=>'👤 Usuarios SSH','singbox'=>'🧩 Usuarios V2Ray / UUID','inbounds'=>'🔌 Inbounds','online'=>'🟢 En línea','filtering'=>'🛡️ Estado de filtrado','managers'=>'👑 Administradores','settings'=>'⚙️ Ajustes','documents'=>'📄 Documentos'];
 $menuGroups = ['Principal'=>['dashboard'],'Usuarios'=>['users','singbox','inbounds'],'Servidor'=>['online','filtering'],'Sistema'=>['managers','settings','documents']];
 ?>
-<div class="layout"><aside class="side"><div class="logo">⚡ TURBO PANEL</div><p style="color:#8fa3bd"><?=tp_e($_SESSION['admin'])?></p>
+<div class="topbar"><button type="button" id="navBtn" aria-label="Abrir menú">☰</button><div class="logo">⚡ TURBO PANEL</div></div>
+<div id="navOverlay"></div>
+<div class="layout"><aside class="side" id="sideNav"><div class="logo">⚡ TURBO PANEL</div><p style="color:#8fa3bd"><?=tp_e($_SESSION['admin'])?></p>
 <nav class="mainnav"><?php foreach ($menuGroups as $grp=>$keys): ?><div class="grp"><?=$grp?></div><?php foreach ($keys as $k): ?><a class="<?=$page===$k?'on':''?>" <?=$page===$k?'aria-current="page"':''?> href="/?page=<?=$k?>"><?=$menu[$k]?></a><?php endforeach; endforeach; ?></nav>
 <div class="grp">Exportar</div><a href="/export/xray">Clientes Xray JSON</a><a href="/export/singbox">Usuarios sing-box JSON</a>
 <form method="post" onsubmit="return confirm('¿Reiniciar el servidor?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reboot"><button class="ghost">↻ Reiniciar servidor</button></form>
@@ -449,34 +493,51 @@ $host = tp_setting('domain', $_SERVER['HTTP_HOST'] ?? 'servidor');
 <input name="gb" type="number" value="0"><button>Crear lote</button></form></details>
 </div>
 
-<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="kind" value="<?=$kind?>">
-<div class="card" id="lista"><b>Acciones en lote:</b>
-<input name="days" type="number" value="30" style="width:70px">
+<div class="card" id="lista">
+<form class="bulkbar" id="bulkForm" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="kind" value="<?=$kind?>">
+<span class="bulkdays">Acciones en lote · Días <input name="days" type="number" value="30"></span>
 <button name="action" value="renew_bulk">Renovar seleccionados</button>
-<button name="action" value="delete_bulk" onclick="return confirm('¿Borrar seleccionados?')">Borrar seleccionados</button>
-<button name="action" value="delete_all" onclick="return confirm('¿Borrar TODOS estos usuarios?')">Borrar todos</button>
-<table><tr><th></th><th>Cliente / Usuario</th><th><?=$kind==='uuid'?'Protocolo / UUID':'Contraseña'?></th><th>Tráfico</th><th>Límite</th><th>Contacto</th><th>Días</th><th>Registro</th><th>Vence</th><th>Estado</th><th>Acciones</th></tr>
+<button class="ghost" name="action" value="delete_bulk" onclick="return confirm('¿Borrar seleccionados?')">Borrar seleccionados</button>
+<button class="ghost" name="action" value="delete_all" onclick="return confirm('¿Borrar TODOS estos usuarios?')">Borrar todos</button>
+</form>
+<div class="usergrid">
 <?php foreach ($users as $u): $d = tp_days_left($u['end_date'] ?: null, 'active'); $state = tp_user_state($u);
 $ibRow = null; if (!empty($u['inbound_id'])) { $q2 = $db->prepare("SELECT * FROM inbounds WHERE id=?"); $q2->execute([$u['inbound_id']]); $ibRow = $q2->fetch() ?: null; }
+$protoLbl = strtoupper($ibRow['protocol'] ?? $u['protocol']);
 $link = $kind==='uuid' ? tp_user_link($u, $ibRow, explode(':', $host)[0])
                        : ('ssh://' . $u['username'] . '@' . $host . ':' . tp_setting('ssh_port','22')); ?>
-<tr><td><input type="checkbox" name="ids[]" value="<?=$u['id']?>"></td>
-<td><b><?=tp_e($u['username'])?></b><br><small><?=tp_e($u['description'])?></small></td>
-<td><?php if ($kind==='uuid'): ?><?=tp_e(strtoupper($ibRow['protocol'] ?? $u['protocol']))?> · puerto <?=($ibRow['port'] ?? $u['port'])?:'-'?><br><code><?=tp_e($u['uuid'])?></code>
-<?php else: ?><code><?=tp_e($u['password'])?></code><?php endif; ?>
-<br><button type="button" class="copybtn" onclick="tpCopy(this,<?=json_encode($link)?>)">📋 Copiar link<?=$kind==='uuid'?' '.tp_e(strtoupper($ibRow['protocol'] ?? $u['protocol'])):''?></button>
-<?php if ($kind==='uuid'): ?><button type="button" class="ghost copybtn" onclick="tpCopy(this,<?=json_encode($u['uuid'])?>)">Copiar UUID</button><?php endif; ?></td>
-<td><?=round((float)$u['traffic_used'],2)?> / <?=$u['gb_limit']?:'∞'?> GB</td><td><?=$u['limit_conn']?></td>
-<td><?=tp_e($u['email'])?><br><?=tp_e($u['phone'])?></td><td><?=$u['end_date']?$d:'∞'?></td>
-<td><?=tp_e(substr((string)$u['created_at'],0,10))?></td><td><?=tp_e($u['end_date']?:'sin vencimiento')?></td>
-<td class="<?=$state==='activo'?'on':'off'?>"><?=$state?></td>
-<td>
-<details><summary>Editar / Renovar</summary><?php tp_user_form($csrf,$kind,$u); ?><form class="ibform" method="post"><section class="ibsec"><h3>Renovar</h3><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="renew"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><?php tp_ib_field('Días','<input name="days" type="number" value="30">'); ?><label class="ibcheck"><input type="checkbox" name="from_today" value="1"> desde hoy</label><label class="ibcheck"><input type="checkbox" name="reset_traffic" value="1"> reiniciar tráfico</label></section><button class="ibsubmit">Renovar</button></form></details>
-<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost"><?=$u['status']==='active'?'Desactivar':'Activar'?></button></form>
-<form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reset_traffic"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost">Reiniciar tráfico</button></form>
-<?php if ($kind==='uuid'): ?><form class="inline" method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="newuuid"><input type="hidden" name="id" value="<?=$u['id']?>"><button class="ghost">Nuevo UUID</button></form><?php endif; ?>
-<form class="inline" method="post" onsubmit="return confirm('¿Borrar usuario?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button>Borrar</button></form>
-</td></tr><?php endforeach; ?></table></div></form>
+<article class="ucard">
+<div class="uhead"><input type="checkbox" form="bulkForm" name="ids[]" value="<?=$u['id']?>" aria-label="Seleccionar <?=tp_e($u['username'])?>">
+<div><div class="uname"><?=tp_e($u['username'])?></div><?php if (!empty($u['description'])): ?><div class="udesc"><?=tp_e($u['description'])?></div><?php endif; ?></div>
+<span class="pill<?=$state==='activo'?'':' off'?>"><?=$state?></span></div>
+<div class="umeta">
+<?php if ($kind==='uuid'): ?>
+<div><span>Protocolo</span><b><?=tp_e($protoLbl)?> · puerto <?=($ibRow['port'] ?? $u['port'])?:'-'?></b></div>
+<div><span>UUID</span><code><?=tp_e(substr((string)$u['uuid'],0,8))?>…<?=tp_e(substr((string)$u['uuid'],-4))?></code></div>
+<?php else: ?>
+<div><span>Contraseña</span><code><?=tp_e($u['password'])?></code></div>
+<div><span>Puerto SSH</span><b><?=tp_e(tp_setting('ssh_port','22'))?></b></div>
+<?php endif; ?>
+<div><span>Tráfico</span><b><?=round((float)$u['traffic_used'],2)?> / <?=$u['gb_limit']?:'∞'?> GB</b></div>
+<div><span>Conexiones</span><b><?=$u['limit_conn']?></b></div>
+<div><span>Días</span><b><?=$u['end_date']?$d:'∞'?></b></div>
+<div><span>Vence</span><b><?=tp_e($u['end_date']?:'sin vencimiento')?></b></div>
+<div><span>Registro</span><b><?=tp_e(substr((string)$u['created_at'],0,10))?></b></div>
+<?php if (!empty($u['email']) || !empty($u['phone'])): ?><div><span>Contacto</span><b><?=tp_e(trim(($u['email']??'').' '.($u['phone']??'')))?></b></div><?php endif; ?>
+</div>
+<div class="ubtns">
+<button type="button" class="copybtn" data-copy="<?=tp_e($link)?>" data-copy-label="link <?=$kind==='uuid'?tp_e($protoLbl):'SSH'?>">📋 Copiar link<?=$kind==='uuid'?' '.tp_e($protoLbl):''?></button>
+<?php if ($kind==='uuid'): ?><button type="button" class="ghost copybtn" data-copy="<?=tp_e($u['uuid'])?>" data-copy-label="UUID">Copiar UUID</button><?php endif; ?>
+<details><summary>✏️ Editar / Renovar</summary><?php tp_user_form($csrf,$kind,$u); ?><form class="ibform" method="post"><section class="ibsec"><h3>Renovar</h3><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="renew"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><?php tp_ib_field('Días','<input name="days" type="number" value="30">'); ?><label class="ibcheck"><input type="checkbox" name="from_today" value="1"> desde hoy</label><label class="ibcheck"><input type="checkbox" name="reset_traffic" value="1"> reiniciar tráfico</label></section><button class="ibsubmit">Renovar</button></form></details>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="toggle"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost"><?=$u['status']==='active'?'Desactivar':'Activar'?></button></form>
+<form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="reset_traffic"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button class="ghost">Reiniciar tráfico</button></form>
+<?php if ($kind==='uuid'): ?><form method="post"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="newuuid"><input type="hidden" name="id" value="<?=$u['id']?>"><button class="ghost">Nuevo UUID</button></form><?php endif; ?>
+<form method="post" onsubmit="return confirm('¿Borrar usuario?')"><input type="hidden" name="csrf" value="<?=$csrf?>"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?=$u['id']?>"><input type="hidden" name="kind" value="<?=$kind?>"><button>Borrar</button></form>
+</div>
+</article>
+<?php endforeach; ?>
+<?php if (!$users): ?><p>Sin usuarios todavía.</p><?php endif; ?>
+</div></div>
 
 
 
@@ -530,7 +591,7 @@ $ports = @shell_exec("ss -tln 2>/dev/null | awk 'NR>1{print \$4}' | head -30") ?
 
 <?php elseif ($page === 'documents'): ?>
 <div class="card"><h3>Documentos / ayuda</h3>
-<p><b>TURBO PANEL v4</b> — mismas pantallas que XPanel, código propio.</p>
+<p><b>TURBO PANEL v5</b> — mismas pantallas que XPanel, código propio.</p>
 <ul>
 <li><b>Panel:</b> CPU, RAM, disco, usuarios activos/vencidos, en línea y mayor uso.</li>
 <li><b>Usuarios SSH:</b> crear, lote, editar, renovar, activar/desactivar, reiniciar tráfico, borrar, buscar y filtrar.</li>
@@ -653,20 +714,68 @@ $files = array_values(array_filter(scandir($dir) ?: [], fn($f)=>str_ends_with($f
 <?php endif; ?>
 </main></div>
 <?php endif; ?>
+<div id="tpToast" role="status"></div>
+<div id="tpCopyBox"><div class="sheet"><h3 id="tpCopyTitle">Cópialo de aquí</h3>
+<p id="tpCopyMsg">Toca y mantén presionado el texto y elige Copiar.</p>
+<textarea id="tpCopyText" readonly></textarea>
+<div class="row"><button type="button" id="tpCopyAgain">📋 Copiar</button><button type="button" class="ghost" id="tpCopyClose">Cerrar</button></div>
+</div></div>
 <script>
-function tpCopy(btn,text){
-  var old=btn.textContent;
-  function done(ok){btn.textContent=ok?'¡Copiado!':'Toca y mantén para copiar';setTimeout(function(){btn.textContent=old;},1800);}
-  function fallback(){
-    var ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');
-    ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
-    ta.focus();ta.select();ta.setSelectionRange(0,text.length);
-    var ok=false;try{ok=document.execCommand('copy');}catch(e){}
-    document.body.removeChild(ta);done(ok);
+(function(){
+  var toast=document.getElementById('tpToast'),toastTimer=null;
+  function showToast(msg){toast.textContent=msg;toast.classList.add('show');
+    clearTimeout(toastTimer);toastTimer=setTimeout(function(){toast.classList.remove('show');},2200);}
+  var box=document.getElementById('tpCopyBox'),ta=document.getElementById('tpCopyText'),
+      title=document.getElementById('tpCopyTitle'),msg=document.getElementById('tpCopyMsg');
+  function showBox(text,label){
+    title.textContent='Cópialo de aquí'+(label?' · '+label:'');
+    msg.textContent='El portapapeles automático no respondió. El texto ya está seleccionado: toca y mantén presionado y elige Copiar.';
+    ta.value=text;box.classList.add('show');
+    setTimeout(function(){ta.focus();ta.select();try{ta.setSelectionRange(0,text.length);}catch(e){}},60);
   }
-  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(function(){done(true);},fallback);}
-  else fallback();
-}
-var cur=document.querySelector('.mainnav a.on');if(cur&&cur.scrollIntoView)cur.scrollIntoView({inline:'center',block:'nearest'});
+  function hideBox(){box.classList.remove('show');}
+  document.getElementById('tpCopyClose').addEventListener('click',hideBox);
+  box.addEventListener('click',function(e){if(e.target===box)hideBox();});
+  function execFallback(text){
+    var t=document.createElement('textarea');t.value=text;t.setAttribute('readonly','');
+    t.style.position='fixed';t.style.top='0';t.style.left='0';t.style.width='2em';t.style.height='2em';
+    t.style.fontSize='16px';t.style.opacity='0.01';
+    document.body.appendChild(t);t.focus();t.select();
+    try{t.setSelectionRange(0,text.length);}catch(e){}
+    var ok=false;try{ok=document.execCommand('copy');}catch(e){ok=false;}
+    document.body.removeChild(t);return ok;
+  }
+  function doCopy(text,label,btn){
+    var old=btn?btn.textContent:'';
+    function success(){hideBox();showToast('¡Copiado!'+(label?' '+label:'')); 
+      if(btn){btn.textContent='¡Copiado!';setTimeout(function(){btn.textContent=old;},1800);}}
+    function fail(){showBox(text,label);}
+    if(navigator.clipboard&&window.isSecureContext&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(success,function(){execFallback(text)?success():fail();});
+    }else{
+      execFallback(text)?success():fail();
+    }
+  }
+  document.addEventListener('click',function(e){
+    var btn=e.target.closest?e.target.closest('[data-copy]'):null;
+    if(!btn)return;
+    e.preventDefault();
+    doCopy(btn.getAttribute('data-copy')||'',btn.getAttribute('data-copy-label')||'',btn);
+  });
+  document.getElementById('tpCopyAgain').addEventListener('click',function(){
+    ta.focus();ta.select();try{ta.setSelectionRange(0,ta.value.length);}catch(e){}
+    var ok=false;try{ok=document.execCommand('copy');}catch(e){}
+    if(ok){hideBox();showToast('¡Copiado!');}
+    else{msg.textContent='Mantén presionado el texto seleccionado y elige Copiar.';}
+  });
+  // Menú cajón en teléfono: cerrado por defecto, hamburguesa abre, fuera o enlace cierra
+  var navBtn=document.getElementById('navBtn'),overlay=document.getElementById('navOverlay');
+  function closeNav(){document.body.classList.remove('nav-open');}
+  if(navBtn)navBtn.addEventListener('click',function(){document.body.classList.toggle('nav-open');});
+  if(overlay)overlay.addEventListener('click',closeNav);
+  document.querySelectorAll('#sideNav a').forEach(function(a){a.addEventListener('click',closeNav);});
+  var cur=document.querySelector('.mainnav a.on');
+  if(cur&&window.innerWidth>1024&&cur.scrollIntoView)cur.scrollIntoView({block:'nearest'});
+})();
 </script>
 </body></html>
