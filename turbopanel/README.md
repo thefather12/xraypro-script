@@ -1,5 +1,14 @@
 # TURBO PANEL
 
+## v6.1 (local, sin publicar)
+Bloquea inbounds en puertos ya usados por servicios del script/sistema
+(ej. WebSocket SSH en el 80): Xray no podría escuchar y el cliente
+caía en el otro servicio (connected sin ping, closed pipe). Sugiere
+puerto libre. apply-xray avisa el choque en sincronización.
+Formulario inbound condicional: Sin TLS oculta campos TLS/Reality,
+sniffing apagado oculta su detalle, y Transporte/Protocolo muestran
+solo lo que aplica (TUIC/Hysteria2 sin Stream/Seguridad/Sniffing).
+
 ## v6 (local, sin publicar)
 Formulario de inbound completo estilo 3x-ui en diseño A: Básico (activado,
 remark, address/listen, dirección compartida, puerto, tráfico total,

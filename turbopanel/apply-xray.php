@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v6 — Aplica inbounds y usuarios del panel a Xray. Solo CLI, cron de root cada 1 min.
+// TURBO PANEL v6.1 — Aplica inbounds y usuarios del panel a Xray. Solo CLI, cron de root cada 1 min.
 // Fusiona los inbounds del panel en /etc/xraypro/users.json (fuente del script, marcados
 // source=turbopanel; los del script no se tocan), regenera config, valida con xray run -test,
 // revierte si falla y reinicia Xray. Corta vencidos y tráfico agotado. El panel web no tiene sudo.
@@ -233,8 +233,22 @@ if (!str_contains($test, 'Configuration OK')) {
     tp_set_setting('xray_sync', 'ERROR ' . date('Y-m-d H:i:s') . ' config inválida, revertido: ' . trim(substr($test, -300)));
     echo "ERROR config inválida, revertido\n$test\n"; exit(1);
 }
+// Choque de puerto con otro servicio (ej. WebSocket SSH en el 80): run -test no lo
+// detecta porque no abre puertos. Si pasa, Xray no escucha ese inbound y el cliente
+// cae en el otro servicio. Avisar en sincronización en vez de decir OK.
+$conflicts = [];
+foreach ($panelIbs as $ib) {
+    if (empty($ib['enable'])) continue;
+    $c = tp_port_conflict((int)$ib['port'], 0);
+    // Al aplicar, Xray actual puede ya escuchar el puerto de este inbound: no es choque.
+    if ($c !== '' && !str_contains($c, 'ya lo escucha Xray')) $conflicts[] = $ib['tag'] . ': ' . $c;
+}
 rename($tmpConf, $XRAY_CONF);
 if (!$NO_RESTART) @shell_exec('systemctl restart xray 2>/dev/null');
+if ($conflicts) {
+    tp_set_setting('xray_sync', 'ERROR ' . date('Y-m-d H:i:s') . ' choque de puerto: ' . implode('; ', $conflicts) . '. Cambia el puerto del inbound o apaga ese servicio en XRAYPRO.');
+    echo "ERROR choque de puerto: " . implode('; ', $conflicts) . "\n";
+} else
 tp_set_setting('xray_sync', 'OK ' . date('Y-m-d H:i:s') . ' inbounds panel: ' . count($panelIbs));
 $db->exec("UPDATE action_queue SET done=1 WHERE action='sync_xray' AND done=0");
 echo "OK inbounds panel aplicados: " . count($panelIbs) . " (config válida" . ($NO_RESTART ? ', sin reiniciar' : ', Xray reiniciado') . ")\n";

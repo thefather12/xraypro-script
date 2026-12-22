@@ -2,7 +2,7 @@
 // TURBO PANEL v6 — mismas pantallas/menús que XPanel, código propio, diseño oscuro/dorado, en español.
 require __DIR__ . '/lib.php';
 
-function tp_ib_field($label,$inner){ echo '<label class="ibfield"><span>'.tp_e($label).'</span>'.$inner.'</label>'; }
+function tp_ib_field($label,$inner,$cond=''){ echo '<label class="ibfield"'.($cond!==''?' data-cond="'.tp_e($cond).'"':'').'><span>'.tp_e($label).'</span>'.$inner.'</label>'; }
 function tp_ib_select($name,$opts,$cur){ $h='<select name="'.$name.'">'; foreach($opts as $k=>$v){ $h.='<option value="'.tp_e($k).'"'.((string)$cur===(string)$k?' selected':'').'>'.tp_e($v).'</option>'; } return $h.'</select>'; }
 function tp_ib_form($csrf,$ib=null){
  $v=function($k,$d='')use($ib){ return $ib[$k]??$d; };
@@ -18,40 +18,41 @@ function tp_ib_form($csrf,$ib=null){
  tp_ib_field('Puerto','<input name="port" type="number" placeholder="puerto" value="'.tp_e($v('port')).'"'.($edit?'':' required').'>');
  tp_ib_field('Tráfico total GB (0 = sin límite)','<input name="total_gb" type="number" value="'.tp_e($v('total_gb',0)).'">');
  tp_ib_field('Reinicio de tráfico',tp_ib_select('traffic_reset',['never'=>'nunca','daily'=>'diario','weekly'=>'semanal','monthly'=>'mensual'],$v('traffic_reset','never')));
- echo '</section><section class="ibsec"><h3>Stream</h3>';
+ echo '</section><section class="ibsec" data-cond="xrayonly"><h3>Stream</h3>';
  tp_ib_field('Transporte',tp_ib_select('network',['xhttp'=>'XHTTP','ws'=>'WebSocket','tcp'=>'TCP','grpc'=>'gRPC','httpupgrade'=>'HTTPUpgrade'],$v('network','ws')));
- tp_ib_field('Host','<input name="host" placeholder="host / dominio (ej. tu dominio)" value="'.tp_e($v('host')).'">');
- tp_ib_field('Path','<input name="path" placeholder="path" value="'.tp_e($v('path','/')).'">');
- tp_ib_field('Heartbeat WS (seg, 0 = no)','<input name="ws_heartbeat" type="number" value="'.tp_e($v('ws_heartbeat',0)).'">');
- tp_ib_field('Headers WS (JSON)','<input name="ws_headers" placeholder=&quot;{}&quot; value="'.tp_e($v('ws_headers')).'">');
+ tp_ib_field('Host','<input name="host" placeholder="host / dominio (ej. tu dominio)" value="'.tp_e($v('host')).'">','hostpath');
+ tp_ib_field('Path','<input name="path" placeholder="path" value="'.tp_e($v('path','/')).'">','hostpath');
+ tp_ib_field('Heartbeat WS (seg, 0 = no)','<input name="ws_heartbeat" type="number" value="'.tp_e($v('ws_heartbeat',0)).'">','wsonly');
+ tp_ib_field('Headers WS (JSON)','<input name="ws_headers" placeholder=&quot;{}&quot; value="'.tp_e($v('ws_headers')).'">','wsonly');
  tp_ib_field('Proxy Protocol',tp_ib_select('accept_proxy',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('accept_proxy',0)));
- tp_ib_field('Mode XHTTP',tp_ib_select('mode',array_combine(['packet-up','stream-up','stream-one','auto'],['packet-up','stream-up','stream-one','auto']),$v('mode','packet-up')));
- tp_ib_field('serviceName gRPC','<input name="service_name" placeholder="serviceName gRPC" value="'.tp_e($v('service_name')).'">');
- echo '</section><section class="ibsec"><h3>Seguridad</h3>';
+ tp_ib_field('Mode XHTTP',tp_ib_select('mode',array_combine(['packet-up','stream-up','stream-one','auto'],['packet-up','stream-up','stream-one','auto']),$v('mode','packet-up')),'xhttponly');
+ tp_ib_field('serviceName gRPC','<input name="service_name" placeholder="serviceName gRPC" value="'.tp_e($v('service_name')).'">','grpconly');
+ echo '</section><section class="ibsec" data-cond="xrayonly"><h3>Seguridad</h3>';
  tp_ib_field('Seguridad',tp_ib_select('security',['none'=>'Sin TLS','tls'=>'TLS','reality'=>'Reality'],$v('security','tls')));
- tp_ib_field('SNI','<input name="sni" placeholder="SNI (vacío = host)" value="'.tp_e($v('sni')).'">');
- tp_ib_field('Certificado',tp_ib_select('cert_source',['self'=>'Autofirmado (con SAN)','letsencrypt'=>"Let's Encrypt (ruta automática)",'file'=>'Ruta de archivo manual'],$v('cert_source','self')));
- tp_ib_field('Ruta certificado (Public Key)','<input name="cert_file" placeholder="/etc/letsencrypt/live/dominio/fullchain.pem" value="'.tp_e($v('cert_file')).'">');
- tp_ib_field('Ruta llave (Private Key)','<input name="key_file" placeholder="/etc/letsencrypt/live/dominio/privkey.pem" value="'.tp_e($v('key_file')).'">');
- tp_ib_field('Cipher Suites','<input name="cipher_suites" placeholder="vacío = Auto" value="'.tp_e($v('cipher_suites')).'">');
- tp_ib_field('TLS mín',tp_ib_select('tls_min',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_min','1.2')));
- tp_ib_field('TLS máx',tp_ib_select('tls_max',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_max','1.3')));
- tp_ib_field('uTLS Fingerprint',tp_ib_select('fingerprint',array_combine(['chrome','firefox','safari','ios','android','edge','randomized','none'],['chrome','firefox','safari','ios','android','edge','randomized','none']),$v('fingerprint','chrome')));
- tp_ib_field('ALPN',tp_ib_select('alpn',[''=>'automático','h2,http/1.1'=>'h2 + http/1.1','h2'=>'h2','http/1.1'=>'http/1.1'],$v('alpn','h2,http/1.1')));
- tp_ib_field('Curve Preferences','<input name="curve_prefs" placeholder="vacío = automático" value="'.tp_e($v('curve_prefs')).'">');
- tp_ib_field('Rechazar SNI desconocido',tp_ib_select('reject_unknown_sni',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('reject_unknown_sni',0)));
- tp_ib_field('OCSP Stapling (seg, 0 = no)','<input name="ocsp_stapling" type="number" value="'.tp_e($v('ocsp_stapling',0)).'">');
- tp_ib_field('allowInsecure (enlace)',tp_ib_select('allow_insecure',['1'=>'sí (autofirmado)','0'=>'no (certificado válido)'],(string)(int)$v('allow_insecure',1)));
- tp_ib_field('Destino Reality','<input name="reality_dest" placeholder="destino Reality" value="'.tp_e($v('reality_dest','www.microsoft.com:443')).'">');
- tp_ib_field('Flow',tp_ib_select('flow',[''=>'sin flow / automático','xtls-rprx-vision'=>'xtls-rprx-vision'],$v('flow','')));
- echo '</section><section class="ibsec"><h3>Sniffing</h3>';
+ tp_ib_field('SNI','<input name="sni" placeholder="SNI (vacío = host)" value="'.tp_e($v('sni')).'">','tlsreality');
+ tp_ib_field('Certificado',tp_ib_select('cert_source',['self'=>'Autofirmado (con SAN)','letsencrypt'=>"Let's Encrypt (ruta automática)",'file'=>'Ruta de archivo manual'],$v('cert_source','self')),'tlsonly');
+ tp_ib_field('Ruta certificado (Public Key)','<input name="cert_file" placeholder="/etc/letsencrypt/live/dominio/fullchain.pem" value="'.tp_e($v('cert_file')).'">','certfile');
+ tp_ib_field('Ruta llave (Private Key)','<input name="key_file" placeholder="/etc/letsencrypt/live/dominio/privkey.pem" value="'.tp_e($v('key_file')).'">','certfile');
+ tp_ib_field('Cipher Suites','<input name="cipher_suites" placeholder="vacío = Auto" value="'.tp_e($v('cipher_suites')).'">','tlsonly');
+ tp_ib_field('TLS mín',tp_ib_select('tls_min',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_min','1.2')),'tlsonly');
+ tp_ib_field('TLS máx',tp_ib_select('tls_max',[''=>'automático','1.2'=>'1.2','1.3'=>'1.3'],$v('tls_max','1.3')),'tlsonly');
+ tp_ib_field('uTLS Fingerprint',tp_ib_select('fingerprint',array_combine(['chrome','firefox','safari','ios','android','edge','randomized','none'],['chrome','firefox','safari','ios','android','edge','randomized','none']),$v('fingerprint','chrome')),'tlsreality');
+ tp_ib_field('ALPN',tp_ib_select('alpn',[''=>'automático','h2,http/1.1'=>'h2 + http/1.1','h2'=>'h2','http/1.1'=>'http/1.1'],$v('alpn','h2,http/1.1')),'tlsreality');
+ tp_ib_field('Curve Preferences','<input name="curve_prefs" placeholder="vacío = automático" value="'.tp_e($v('curve_prefs')).'">','tlsonly');
+ tp_ib_field('Rechazar SNI desconocido',tp_ib_select('reject_unknown_sni',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('reject_unknown_sni',0)),'tlsonly');
+ tp_ib_field('OCSP Stapling (seg, 0 = no)','<input name="ocsp_stapling" type="number" value="'.tp_e($v('ocsp_stapling',0)).'">','tlsonly');
+ tp_ib_field('allowInsecure (enlace)',tp_ib_select('allow_insecure',['1'=>'sí (autofirmado)','0'=>'no (certificado válido)'],(string)(int)$v('allow_insecure',1)),'tlsonly');
+ tp_ib_field('Destino Reality','<input name="reality_dest" placeholder="destino Reality" value="'.tp_e($v('reality_dest','www.microsoft.com:443')).'">','realityonly');
+ tp_ib_field('Flow',tp_ib_select('flow',[''=>'sin flow / automático','xtls-rprx-vision'=>'xtls-rprx-vision'],$v('flow','')),'flowonly');
+ echo '</section><section class="ibsec" data-cond="xrayonly"><h3>Sniffing</h3>';
  tp_ib_field('Sniffing',tp_ib_select('sniffing',['1'=>'encendido','0'=>'apagado'],(string)(int)$v('sniffing',1)));
- tp_ib_field('DestOverride','<input name="sniff_dest" placeholder="http,tls,quic" value="'.tp_e($v('sniff_dest','http,tls,quic')).'">');
- tp_ib_field('Metadata only',tp_ib_select('sniff_metadata',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('sniff_metadata',0)));
- tp_ib_field('Route only',tp_ib_select('sniff_route',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('sniff_route',0)));
- tp_ib_field('IP excluidas','<input name="sniff_excluded_ip" placeholder="geoip:private" value="'.tp_e($v('sniff_excluded_ip')).'">');
- tp_ib_field('Dominios excluidos','<input name="sniff_excluded_domain" placeholder="domain:ejemplo.com" value="'.tp_e($v('sniff_excluded_domain')).'">');
+ tp_ib_field('DestOverride','<input name="sniff_dest" placeholder="http,tls,quic" value="'.tp_e($v('sniff_dest','http,tls,quic')).'">','sniffon');
+ tp_ib_field('Metadata only',tp_ib_select('sniff_metadata',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('sniff_metadata',0)),'sniffon');
+ tp_ib_field('Route only',tp_ib_select('sniff_route',['0'=>'apagado','1'=>'encendido'],(string)(int)$v('sniff_route',0)),'sniffon');
+ tp_ib_field('IP excluidas','<input name="sniff_excluded_ip" placeholder="geoip:private" value="'.tp_e($v('sniff_excluded_ip')).'">','sniffon');
+ tp_ib_field('Dominios excluidos','<input name="sniff_excluded_domain" placeholder="domain:ejemplo.com" value="'.tp_e($v('sniff_excluded_domain')).'">','sniffon');
  echo '</section><p><small>Con TLS y certificado válido (Let\'s Encrypt) pon allowInsecure en «no». Con autofirmado déjalo en «sí». En WebSocket el ALPN siempre incluye http/1.1 (si no, no conecta). TUIC/Hysteria2 van por UDP con sing-box; Transporte/Seguridad no aplican.</small></p><button class="ibsubmit">'.($edit?'Guardar':'Crear inbound').'</button></form>';
+echo '<script>(function(){var f=document.currentScript.previousElementSibling;if(!f)return;function v(n){var e=f.querySelector("[name="+n+"]");return e?e.value:"";}function show(c){var proto=v("protocol"),net=v("network"),sec=v("security"),sniff=v("sniffing"),cert=v("cert_source");var udp=(proto==="tuic"||proto==="hysteria2");switch(c){case "xrayonly":return !udp;case "hostpath":return ["ws","xhttp","httpupgrade"].indexOf(net)>=0;case "wsonly":return net==="ws";case "xhttponly":return net==="xhttp";case "grpconly":return net==="grpc";case "tlsonly":return sec==="tls";case "tlsreality":return sec==="tls"||sec==="reality";case "realityonly":return sec==="reality";case "certfile":return sec==="tls"&&cert==="file";case "flowonly":return proto==="vless"&&net==="tcp"&&(sec==="tls"||sec==="reality");case "sniffon":return sniff==="1";default:return true;}}function apply(){f.querySelectorAll("[data-cond]").forEach(function(el){var on=show(el.getAttribute("data-cond"));el.style.display=on?"":"none";el.querySelectorAll("input,select,textarea").forEach(function(i){i.disabled=!on;});});}["protocol","network","security","sniffing","cert_source"].forEach(function(n){var e=f.querySelector("[name="+n+"]");if(e)e.addEventListener("change",apply);});apply();})();</script>';
 }
 function tp_user_form($csrf,$kind,$u=null){
  $edit=$u!==null; $v=function($k,$d='')use($u){ return $u[$k]??$d; };
@@ -267,6 +268,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
                 $dup = $db->prepare("SELECT COUNT(*) c FROM inbounds WHERE port=? AND id<>? AND protocol NOT IN ('tuic','hysteria2')");
                 $dup->execute([$port, $act === 'ib_edit' ? $id : 0]);
                 if (!in_array($ibProto, ['tuic','hysteria2'], true) && (int)$dup->fetch()['c'] > 0) { flash('Ese puerto TCP ya lo usa otro inbound del panel. Elige otro.'); back('inbounds'); }
+                if (!in_array($ibProto, ['tuic','hysteria2'], true)) {
+                    $conf = tp_port_conflict($port, $act === 'ib_edit' ? $id : 0);
+                    if ($conf !== '') { flash('No se guardó: ' . $conf . '. Xray no podría escuchar ahí y el usuario no conectaría. Usa un puerto libre, ej. ' . tp_free_port_hint() . ', o apaga ese servicio en XRAYPRO.'); back('inbounds'); }
+                }
                 try {
                     if ($act === 'ib_create')
                         $db->prepare("INSERT INTO inbounds(tag,protocol,port,network,security,host,path,mode,reality_dest,fingerprint,alpn,sni,service_name,flow,allow_insecure,sniffing,tls_min,tls_max,listen,share_addr,total_gb,traffic_reset,ws_heartbeat,ws_headers,accept_proxy,cert_source,cert_file,key_file,cipher_suites,curve_prefs,reject_unknown_sni,ocsp_stapling,sniff_dest,sniff_metadata,sniff_route,sniff_excluded_ip,sniff_excluded_domain,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")->execute($vals);

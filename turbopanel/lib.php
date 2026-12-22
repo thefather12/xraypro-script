@@ -122,6 +122,51 @@ function tp_queue(string $action, string $param = ''): void {
 }
 
 function tp_sync_queue(): void { tp_queue('sync_xray'); tp_queue('sync_singbox'); } // apply-xray.php + apply-singbox.php (cron root ≤1 min)
+
+function tp_port_conflict(int $port, int $exceptId = 0): string {
+    // Choque con servicios del sistema/script (ej. WebSocket SSH en el 80 de la 5.55):
+    // xray run -test NO abre puertos, así que sin esto el inbound se guarda, Xray no
+    // puede escuchar y el cliente cae en el otro servicio (closed pipe, sin ping).
+    $names = ['ws'=>'WebSocket SSH','wss'=>'WebSocket+SSL','openssh'=>'OpenSSH','dropbear'=>'Dropbear',
+              'stunnel'=>'Stunnel SSL','bhttp'=>'BHTTP','hcr'=>'HCR','squid'=>'Squid','sslh'=>'SSLH'];
+    $data = @json_decode((string)@file_get_contents(getenv('TP_USERS_JSON') ?: '/etc/xraypro/users.json'), true);
+    if (is_array($data)) {
+        foreach (($data['ssh']['services'] ?? []) as $k => $svc) {
+            if (in_array($k, ['slowdns','openvpn','udpcustom','hysteria','udpgw','tuic'], true)) continue; // UDP no choca con TCP
+            $ports = array_map('intval', (array)($svc['ports'] ?? [$svc['port'] ?? 0]));
+            if (in_array($port, $ports, true) && !empty($svc['enable'] ?? $svc['enabled'] ?? true))
+                return 'el puerto ' . $port . ' ya lo usa ' . ($names[$k] ?? $k) . ' del script';
+        }
+        foreach (($data['inbounds'] ?? []) as $ib) {
+            if (($ib['source'] ?? '') !== 'turbopanel' && (int)($ib['port'] ?? 0) === $port && !empty($ib['enable'] ?? true))
+                return 'el puerto ' . $port . ' ya lo usa un inbound del script (' . ($ib['tag'] ?? '') . ')';
+        }
+    }
+    $out = (string)@shell_exec('ss -tlnp 2>/dev/null');
+    foreach (explode("\n", $out) as $line) {
+        if (!preg_match('/[:.]' . $port . '\\s/', $line)) continue;
+        if (preg_match('/users:\(\("([^"]+)"/', $line, $m)) {
+            if ($m[1] === 'xray') {
+                // Xray ya escucha ahí: solo vale si es este mismo inbound al editarlo.
+                if ($exceptId > 0) {
+                    $st = tp_db()->prepare("SELECT COUNT(*) c FROM inbounds WHERE id=? AND port=?");
+                    $st->execute([$exceptId, $port]);
+                    if ((int)$st->fetch()['c'] > 0) return '';
+                }
+                return 'el puerto ' . $port . ' ya lo escucha Xray (otro inbound)';
+            }
+            $who = $m[1] === 'python3' ? 'WebSocket SSH (python)' : $m[1];
+            return 'el puerto ' . $port . ' ya lo escucha ' . $who;
+        }
+        return 'el puerto ' . $port . ' ya está en escucha en el servidor';
+    }
+    return '';
+}
+function tp_free_port_hint(): int {
+    foreach ([2052, 2082, 2086, 2095, 8881, 2053] as $p) if (tp_port_conflict($p) === '') return $p;
+    return 2052;
+}
+
 function tp_inbounds(): array { return tp_db()->query("SELECT * FROM inbounds ORDER BY id")->fetchAll(); }
 function tp_user_password(array $u): string {
     // Contraseña por usuario para TUIC/Hysteria2: se genera una vez y queda en la BD.
