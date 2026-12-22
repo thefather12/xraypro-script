@@ -439,7 +439,19 @@ body.light .ucard{background:#fff}
 .ubtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .ubtns button{flex:1 1 130px;padding:12px 10px;border-radius:12px;font-size:15px;white-space:normal;margin:0}
 .ubtns form{flex:1 1 130px;display:flex}.ubtns form button{flex:1}
-.ubtns details{flex:1 1 100%;margin:0}.ubtns details summary{padding:12px 4px}
+.ubtns details{flex:1 1 100%;margin:0;min-width:0}.ubtns details summary{padding:12px 4px}
+/* v6.2: editar/renovar dentro de la tarjeta no hereda el flex de botones */
+.ubtns details form.ibform{display:block;flex:none;width:100%;max-width:100%;margin:8px 0}
+.ubtns details .ibsec{display:block;width:100%}
+.ubtns details .ibsubmit{display:block;width:100%;height:auto;min-height:52px;padding:15px}
+@media(max-width:640px){
+.ibform{max-width:100%}
+.ibsec{padding:16px 14px}
+.ibfield>span.uuidrow{flex-wrap:wrap}
+.uuidrow input{flex:1 1 100%;width:100%}
+.uuidrow button{flex:1 1 45%;min-height:48px;padding:12px 8px}
+.umeta{grid-template-columns:1fr 1fr}
+}
 .copybtn{min-height:48px}
 #tpToast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(20px);background:#17351f;color:#c9f5d2;border:1px solid #1f6b45;padding:13px 20px;border-radius:14px;font-weight:800;font-size:16px;opacity:0;pointer-events:none;transition:.25s;z-index:200;max-width:92vw;text-align:center}
 #tpToast.show{opacity:1;transform:translateX(-50%)}

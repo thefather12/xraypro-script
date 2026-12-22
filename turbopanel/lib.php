@@ -67,12 +67,14 @@ function tp_user_state(array $u): string {
 }
 function tp_checkuser(string $uuid): array {
     $uuid = trim(strtolower($uuid));
-    if ($uuid === '') return ['days' => 0];
+    if ($uuid === '') return ['days' => 0, 'found' => false, 'status' => 'not_found'];
     $st = tp_db()->prepare("SELECT * FROM users WHERE lower(uuid)=? LIMIT 1");
     $st->execute([$uuid]);
     $row = $st->fetch();
-    if (!$row || tp_user_state($row) !== 'activo') return ['days' => 0];
-    return ['days' => tp_days_left($row['end_date'] ?: null, $row['status'])];
+    if (!$row) return ['days' => 0, 'found' => false, 'status' => 'not_found'];
+    $state = tp_user_state($row);
+    if ($state !== 'activo') return ['days' => 0, 'found' => true, 'status' => $state === 'desactivado' ? 'disabled' : 'expired'];
+    return ['days' => tp_days_left($row['end_date'] ?: null, $row['status']), 'found' => true, 'status' => 'active'];
 }
 function tp_e($v): string { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); }
 function tp_valid_uuid(string $u): bool {

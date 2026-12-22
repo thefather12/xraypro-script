@@ -19,7 +19,7 @@ XRAY_CONF="$XRAY_CONF_DIR/config.json"
 CHECK_PY="$BASE_DIR/check_server.py"
 MENU_CMD="/usr/local/bin/xraypro"
 REPO_RAW="https://raw.githubusercontent.com/thefather12/xraypro-script/main"
-XRAYPRO_VERSION="5.57"
+XRAYPRO_VERSION="5.58"
 XRAY_RELEASES="https://github.com/XTLS/Xray-core/releases/latest/download"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
@@ -147,14 +147,15 @@ def info_ssh(nombre):
             }
     return None
 
-def dias_uuid(uuid):
+def info_uuid(uuid):
     for ib in load().get("inbounds", []):
         for c in ib.get("clients", []):
             if c.get("uuid") == uuid:
                 if not c.get("enable", True):
-                    return 0
-                return dias(c.get("expiry"))
-    return 0
+                    return {"days": 0, "found": True, "status": "disabled"}
+                d = dias(c.get("expiry"))
+                return {"days": d, "found": True, "status": "active" if d > 0 else "expired"}
+    return {"days": 0, "found": False, "status": "not_found"}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -184,7 +185,7 @@ class H(BaseHTTPRequestHandler):
             self.send_json(info or {"error": "user not found"}, 200 if info else 404)
             return
         uuid = (q.get("uuid") or [""])[0]
-        self.send_json({"days": dias_uuid(uuid)})
+        self.send_json(info_uuid(uuid))
 
     def do_POST(self):
         u = urlparse(self.path)
@@ -202,7 +203,7 @@ class H(BaseHTTPRequestHandler):
                 self.send_json({"error": "user not found", "username": nombre}, 404)
             return
         uuid = datos.get("uuid") or ""
-        self.send_json({"days": dias_uuid(uuid)})
+        self.send_json(info_uuid(uuid))
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

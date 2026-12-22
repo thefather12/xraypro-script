@@ -1,5 +1,12 @@
 # TURBO PANEL
 
+## v6.2 (local, sin publicar)
+Editar/Renovar cliente en teléfono: secciones apiladas en una columna,
+UUID ancho completo con Generar/Pegar debajo y botones Guardar/Renovar
+normales. (El formulario heredaba el flex de la fila de botones y las
+secciones salían como columnas aplastadas con botones gigantes.)
+CheckUser devuelve found/status además de days.
+
 ## v6.1 (local, sin publicar)
 Bloquea inbounds en puertos ya usados por servicios del script/sistema
 (ej. WebSocket SSH en el 80): Xray no podría escuchar y el cliente
