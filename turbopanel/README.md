@@ -1,5 +1,18 @@
 # TURBO PANEL
 
+## v6 (local, sin publicar)
+Formulario de inbound completo estilo 3x-ui en diseño A: Básico (activado,
+remark, address/listen, dirección compartida, puerto, tráfico total,
+reinicio), Stream (transporte, host, path, heartbeat, headers, proxy
+protocol, mode, serviceName), Seguridad (TLS/Reality, SNI, certificado
+autofirmado con SAN / Let's Encrypt / ruta manual, cipher suites, TLS
+mín/máx, uTLS, ALPN, curve, rechazar SNI desconocido, OCSP, allowInsecure)
+y Sniffing (destOverride, metadata/route only, excluidos). Correcciones de
+conexión: certificado autofirmado con SAN y regeneración al cambiar
+host/SNI, ALPN de WS siempre incluye http/1.1, SNI del enlace = host,
+Reality acepta el SNI propio, enlace gRPC con serviceName y XHTTP con mode,
+sniffing encendido por defecto y aviso de puerto TCP duplicado.
+
 Panel web propio de XRAYPRO / TURBO-VPN: PHP + SQLite, sin ionCube, sin
 licencia y sin llamadas externas.
 

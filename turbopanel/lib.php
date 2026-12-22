@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v4 — panel propio para XRAYPRO / TURBO-VPN. Sin ionCube, sin licencia, sin llamadas externas.
+// TURBO PANEL v6 — panel propio para XRAYPRO / TURBO-VPN. Sin ionCube, sin licencia, sin llamadas externas.
 declare(strict_types=1);
 
 function tp_db(): PDO {
@@ -31,7 +31,14 @@ function tp_db(): PDO {
     $pdo->exec("CREATE TABLE IF NOT EXISTS ip_adapters(id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT DEFAULT '', ip TEXT DEFAULT '', status TEXT DEFAULT 'active', note TEXT DEFAULT '')");
     $pdo->exec("CREATE TABLE IF NOT EXISTS inbounds(id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE NOT NULL, protocol TEXT NOT NULL DEFAULT 'vless', port INTEGER NOT NULL, network TEXT DEFAULT 'xhttp', security TEXT DEFAULT 'none', host TEXT DEFAULT '', path TEXT DEFAULT '/', mode TEXT DEFAULT 'packet-up', padding TEXT DEFAULT '', method TEXT DEFAULT '2022-blake3-aes-128-gcm', server_password TEXT DEFAULT '', reality_dest TEXT DEFAULT 'www.microsoft.com:443', reality_private TEXT DEFAULT '', reality_public TEXT DEFAULT '', reality_short TEXT DEFAULT '', fingerprint TEXT DEFAULT 'chrome', alpn TEXT DEFAULT '', sni TEXT DEFAULT '', service_name TEXT DEFAULT '', flow TEXT DEFAULT '', allow_insecure INTEGER DEFAULT 1, sniffing INTEGER DEFAULT 0, tls_min TEXT DEFAULT '', tls_max TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $icols=[]; foreach ($pdo->query("PRAGMA table_info(inbounds)") as $c) $icols[$c['name']]=true;
-    foreach (['fingerprint'=>"TEXT DEFAULT 'chrome'",'alpn'=>"TEXT DEFAULT ''",'sni'=>"TEXT DEFAULT ''",'service_name'=>"TEXT DEFAULT ''",'flow'=>"TEXT DEFAULT ''",'allow_insecure'=>"INTEGER DEFAULT 1",'sniffing'=>"INTEGER DEFAULT 0",'tls_min'=>"TEXT DEFAULT ''",'tls_max'=>"TEXT DEFAULT ''"] as $n=>$d) if(!isset($icols[$n])) $pdo->exec("ALTER TABLE inbounds ADD COLUMN $n $d");
+    foreach (['fingerprint'=>"TEXT DEFAULT 'chrome'",'alpn'=>"TEXT DEFAULT ''",'sni'=>"TEXT DEFAULT ''",'service_name'=>"TEXT DEFAULT ''",'flow'=>"TEXT DEFAULT ''",'allow_insecure'=>"INTEGER DEFAULT 1",'sniffing'=>"INTEGER DEFAULT 1",'tls_min'=>"TEXT DEFAULT ''",'tls_max'=>"TEXT DEFAULT ''",
+      // v6: campos estilo 3x-ui (Basics/Stream/Security/Sniffing)
+      'listen'=>"TEXT DEFAULT ''",'share_addr'=>"TEXT DEFAULT ''",'total_gb'=>"INTEGER DEFAULT 0",'traffic_reset'=>"TEXT DEFAULT 'never'",
+      'ws_heartbeat'=>"INTEGER DEFAULT 0",'ws_headers'=>"TEXT DEFAULT ''",'accept_proxy'=>"INTEGER DEFAULT 0",
+      'cert_source'=>"TEXT DEFAULT 'self'",'cert_file'=>"TEXT DEFAULT ''",'key_file'=>"TEXT DEFAULT ''",
+      'cipher_suites'=>"TEXT DEFAULT ''",'curve_prefs'=>"TEXT DEFAULT ''",'reject_unknown_sni'=>"INTEGER DEFAULT 0",'ocsp_stapling'=>"INTEGER DEFAULT 0",
+      'sniff_dest'=>"TEXT DEFAULT 'http,tls,quic'",'sniff_metadata'=>"INTEGER DEFAULT 0",'sniff_route'=>"INTEGER DEFAULT 0",
+      'sniff_excluded_ip'=>"TEXT DEFAULT ''",'sniff_excluded_domain'=>"TEXT DEFAULT ''"] as $n=>$d) if(!isset($icols[$n])) $pdo->exec("ALTER TABLE inbounds ADD COLUMN $n $d");
     if (!isset($cols['inbound_id'])) $pdo->exec("ALTER TABLE users ADD COLUMN inbound_id INTEGER DEFAULT 0");
     if (!isset($cols['last_bytes'])) $pdo->exec("ALTER TABLE users ADD COLUMN last_bytes INTEGER DEFAULT 0");
     $pdo->exec("CREATE TABLE IF NOT EXISTS action_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, param TEXT DEFAULT '', done INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
@@ -123,6 +130,11 @@ function tp_user_password(array $u): string {
     try { tp_db()->prepare("UPDATE users SET password=? WHERE id=?")->execute([$pass, $u['id']]); } catch (Throwable $e) {}
     return $pass;
 }
+function tp_link_alpn(array $ib): string {
+    $a = array_values(array_filter(array_map('trim', explode(',', $ib['alpn'] ?? ''))));
+    if (in_array($ib['network'] ?? '', ['ws','httpupgrade'], true) && $a && !in_array('http/1.1', $a, true)) $a[] = 'http/1.1';
+    return implode(',', $a);
+}
 function tp_user_link(array $u, ?array $ib, string $addr): string {
     $proto0 = $ib['protocol'] ?? ($u['protocol'] ?? 'vless');
     if ($proto0 === 'tuic' || $proto0 === 'hysteria2') {
@@ -136,19 +148,23 @@ function tp_user_link(array $u, ?array $ib, string $addr): string {
     }
     if (!$ib) return ($u['protocol'] ?? 'vless') . '://' . $u['uuid'] . '@' . $addr . ':' . ($u['port'] ?: 443) . '#' . $u['username'];
     $proto = $ib['protocol']; $net = $ib['network']; $sec = $ib['security'];
+    if (!empty($ib['share_addr'])) $addr = $ib['share_addr']; // estrategia de dirección compartida
     $host = $ib['host']; $path = $net === 'grpc' ? (($ib['service_name'] ?? '') ?: 'grpc') : ($ib['path'] ?: '/'); $name = rawurlencode($u['username']);
     if ($proto === 'vmess') {
         $v = ['v'=>'2','ps'=>$u['username'],'add'=>$addr,'port'=>(string)$ib['port'],'id'=>$u['uuid'],'aid'=>'0',
               'scy'=>'auto','net'=>$net,'type'=>'none','host'=>$host,'path'=>$path,
-              'tls'=>$sec==='tls'?'tls':'','sni'=>$sec==='tls'?($ib['sni']?:$addr):'','fp'=>$sec==='tls'?(($ib['fingerprint']??'chrome')==='none'?'':($ib['fingerprint']??'chrome')):'',
-              'alpn'=>$sec==='tls'?($ib['alpn']??''):'','allowInsecure'=>$sec==='tls'?(string)(int)($ib['allow_insecure']??1):''];
+              'tls'=>$sec==='tls'?'tls':'','sni'=>$sec==='tls'?(($ib['sni']??'')?:($host?:$addr)):'','fp'=>$sec==='tls'?(($ib['fingerprint']??'chrome')==='none'?'':($ib['fingerprint']??'chrome')):'',
+              'alpn'=>$sec==='tls'?tp_link_alpn($ib):'','allowInsecure'=>$sec==='tls'?(string)(int)($ib['allow_insecure']??1):''];
         return 'vmess://' . base64_encode(json_encode($v));
     }
     if ($proto === 'shadowsocks') {
         $ui = rtrim(strtr(base64_encode(($ib['method'] ?: '2022-blake3-aes-128-gcm') . ':' . $ib['server_password'] . ':' . $u['uuid']), '+/', '-_'), '=');
         return "ss://$ui@$addr:{$ib['port']}#$name";
     }
-    $q = ($proto === 'vless' ? 'encryption=none&' : '') . "type=$net&host=" . urlencode($host) . '&path=' . urlencode($path);
+    $q = ($proto === 'vless' ? 'encryption=none&' : '') . "type=$net&host=" . urlencode($host);
+    if ($net === 'grpc') $q .= '&serviceName=' . urlencode($path); // v2rayNG espera serviceName, no path
+    else $q .= '&path=' . urlencode($path);
+    if ($net === 'xhttp') $q .= '&mode=' . urlencode($ib['mode'] ?: 'packet-up');
     $fp = $ib['fingerprint'] ?? 'chrome'; $alpn = $ib['alpn'] ?? '';
     if ($sec === 'reality') {
         $sni = ($ib['sni'] ?? '') ?: explode(':', $ib['reality_dest'] ?: 'www.microsoft.com:443')[0];
@@ -156,8 +172,8 @@ function tp_user_link(array $u, ?array $ib, string $addr): string {
         $flow = ($ib['flow'] ?? '') ?: (($proto === 'vless' && $net === 'tcp') ? 'xtls-rprx-vision' : '');
         if ($flow !== '') $q .= '&flow=' . urlencode($flow);
     } elseif ($sec === 'tls') {
-        $q .= "&security=tls&sni=" . urlencode(($ib['sni'] ?? '') ?: $addr) . ($fp !== 'none' && $fp !== '' ? "&fp=$fp" : '') . '&allowInsecure=' . (int)($ib['allow_insecure'] ?? 1);
-        if ($alpn !== '') $q .= '&alpn=' . urlencode($alpn);
+        $q .= "&security=tls&sni=" . urlencode(($ib['sni'] ?? '') ?: ($host ?: $addr)) . ($fp !== 'none' && $fp !== '' ? "&fp=$fp" : '') . '&allowInsecure=' . (int)($ib['allow_insecure'] ?? 1);
+        $alpn = tp_link_alpn($ib); if ($alpn !== '') $q .= '&alpn=' . urlencode($alpn);
         $flow = $ib['flow'] ?? ''; if ($flow !== '') $q .= '&flow=' . urlencode($flow);
     }
     return "$proto://{$u['uuid']}@$addr:{$ib['port']}?$q#$name";

@@ -1,5 +1,5 @@
 <?php
-// TURBO PANEL v3 — Aplica inbounds y usuarios del panel a Xray. Solo CLI, cron de root cada 1 min.
+// TURBO PANEL v6 — Aplica inbounds y usuarios del panel a Xray. Solo CLI, cron de root cada 1 min.
 // Fusiona los inbounds del panel en /etc/xraypro/users.json (fuente del script, marcados
 // source=turbopanel; los del script no se tocan), regenera config, valida con xray run -test,
 // revierte si falla y reinicia Xray. Corta vencidos y tráfico agotado. El panel web no tiene sudo.
@@ -55,13 +55,21 @@ foreach ($inbounds as $ib) {
         $ib['server_password'] = base64_encode(random_bytes(16));
         $db->prepare("UPDATE inbounds SET server_password=? WHERE id=?")->execute([$ib['server_password'], $ib['id']]);
     }
-    if ($ib['security'] === 'tls') { // certificado autofirmado como el del script
+    if ($ib['security'] === 'tls' && (($ib['cert_source'] ?? 'self') === 'self')) {
+        // Autofirmado CON SAN (sin SAN los clientes modernos lo rechazan) y se regenera si cambia host/SNI.
         @mkdir($CERT_DIR, 0755, true);
         $crt = "$CERT_DIR/{$ib['tag']}.crt"; $key = "$CERT_DIR/{$ib['tag']}.key";
-        if (!file_exists($crt) || !file_exists($key))
-            @shell_exec('openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj ' .
-                escapeshellarg('/CN=' . ($ib['host'] ?: 'turbopanel')) .
+        $cn = ($ib['sni'] ?? '') ?: (($ib['host'] ?? '') ?: 'turbopanel');
+        $san = [];
+        foreach (array_unique(array_filter([$cn, $ib['host'] ?? '', $ib['sni'] ?? ''])) as $d)
+            $san[] = filter_var($d, FILTER_VALIDATE_IP) ? "IP:$d" : "DNS:$d";
+        $mark = "$CERT_DIR/{$ib['tag']}.san"; $want = implode(',', $san);
+        if (!file_exists($crt) || !file_exists($key) || @file_get_contents($mark) !== $want) {
+            @shell_exec('openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj ' . escapeshellarg('/CN=' . $cn) .
+                ' -addext ' . escapeshellarg('subjectAltName=' . $want) .
                 ' -keyout ' . escapeshellarg($key) . ' -out ' . escapeshellarg($crt) . ' 2>/dev/null');
+            @file_put_contents($mark, $want);
+        }
     }
     $clients = [];
     $st = $db->prepare("SELECT * FROM users WHERE kind='uuid' AND inbound_id=? ORDER BY id");
@@ -79,7 +87,7 @@ foreach ($inbounds as $ib) {
         'tag' => $ib['tag'], 'protocol' => $ib['protocol'], 'port' => (int)$ib['port'],
         'network' => $ib['network'], 'security' => $ib['security'],
         'host' => $ib['host'], 'path' => $ib['path'] ?: '/', 'mode' => $ib['mode'] ?: 'packet-up',
-        'padding' => $ib['padding'] ?? '', 'enable' => $ib['status'] === 'active',
+        'padding' => $ib['padding'] ?? '', 'enable' => $ib['status'] === 'active' && !((int)($ib['total_gb'] ?? 0) > 0 && array_sum(array_column($clients,'usedBytes')) >= (int)$ib['total_gb'] * 1000000000),
         'method' => $ib['method'] ?: '2022-blake3-aes-128-gcm',
         'serverPassword' => $ib['server_password'] ?? '',
         'realityDest' => $ib['reality_dest'] ?: 'www.microsoft.com:443',
@@ -90,6 +98,16 @@ foreach ($inbounds as $ib) {
         'serviceName' => $ib['service_name'] ?? '', 'flow' => $ib['flow'] ?? '',
         'allowInsecure' => (int)($ib['allow_insecure'] ?? 1), 'sniffing' => (int)($ib['sniffing'] ?? 0),
         'tlsMin' => $ib['tls_min'] ?? '', 'tlsMax' => $ib['tls_max'] ?? '',
+        'listen' => $ib['listen'] ?? '', 'shareAddr' => $ib['share_addr'] ?? '',
+        'totalGB' => (int)($ib['total_gb'] ?? 0),
+        'wsHeartbeat' => (int)($ib['ws_heartbeat'] ?? 0), 'wsHeaders' => $ib['ws_headers'] ?? '',
+        'acceptProxy' => (int)($ib['accept_proxy'] ?? 0),
+        'certSource' => $ib['cert_source'] ?? 'self', 'certFile' => $ib['cert_file'] ?? '', 'keyFile' => $ib['key_file'] ?? '',
+        'cipherSuites' => $ib['cipher_suites'] ?? '', 'curvePrefs' => $ib['curve_prefs'] ?? '',
+        'rejectUnknownSni' => (int)($ib['reject_unknown_sni'] ?? 0), 'ocspStapling' => (int)($ib['ocsp_stapling'] ?? 0),
+        'sniffDest' => $ib['sniff_dest'] ?? 'http,tls,quic', 'sniffMetadata' => (int)($ib['sniff_metadata'] ?? 0),
+        'sniffRoute' => (int)($ib['sniff_route'] ?? 0),
+        'sniffExcludedIp' => $ib['sniff_excluded_ip'] ?? '', 'sniffExcludedDomain' => $ib['sniff_excluded_domain'] ?? '',
         'source' => 'turbopanel', 'clients' => $clients,
     ];
 }
@@ -131,8 +149,15 @@ function tp_gen_config(array $data, string $certDir): array {
         elseif ($proto === 'socks') $settings = ['auth' => 'password', 'accounts' => $clients, 'udp' => true];
         elseif ($proto === 'http') $settings = ['accounts' => $clients];
         else $settings = ['clients' => $clients];
-        $entry = ['tag' => $ib['tag'], 'listen' => '0.0.0.0', 'port' => (int)$ib['port'], 'protocol' => $proto,
-                  'settings' => $settings, 'sniffing' => ['enabled' => !empty($ib['sniffing']), 'destOverride' => ['http', 'tls', 'quic'], 'routeOnly' => false]];
+        $sniff = ['enabled' => !empty($ib['sniffing']),
+                  'destOverride' => array_values(array_filter(array_map('trim', explode(',', $ib['sniffDest'] ?? 'http,tls,quic')))) ?: ['http','tls','quic'],
+                  'metadataOnly' => !empty($ib['sniffMetadata']), 'routeOnly' => !empty($ib['sniffRoute'])];
+        $exIp = array_values(array_filter(array_map('trim', explode(',', $ib['sniffExcludedIp'] ?? ''))));
+        $exDom = array_values(array_filter(array_map('trim', explode(',', $ib['sniffExcludedDomain'] ?? ''))));
+        if ($exIp) $sniff['ipsExcluded'] = $exIp;
+        if ($exDom) $sniff['domainsExcluded'] = $exDom;
+        $entry = ['tag' => $ib['tag'], 'listen' => ($ib['listen'] ?? '') ?: '0.0.0.0', 'port' => (int)$ib['port'], 'protocol' => $proto,
+                  'settings' => $settings, 'sniffing' => $sniff];
         if (!in_array($proto, ['shadowsocks', 'socks', 'http'], true)) {
             $net = $ib['network'] ?? 'xhttp'; $sec = $ib['security'] ?? 'none';
             $stream = ['network' => $net, 'security' => $sec];
@@ -141,23 +166,43 @@ function tp_gen_config(array $data, string $certDir): array {
                 if (!empty($ib['padding']) && $ib['padding'] !== 'default') $extra['xPaddingBytes'] = $ib['padding'];
                 $stream['xhttpSettings'] = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/',
                     'mode' => $ib['mode'] ?? 'packet-up', 'extra' => $extra];
-            } elseif ($net === 'ws') $stream['wsSettings'] = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/'];
+            } elseif ($net === 'ws') {
+                $ws = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/', 'acceptProxyProtocol' => !empty($ib['acceptProxy'])];
+                if (!empty($ib['wsHeartbeat'])) $ws['heartbeatPeriod'] = (int)$ib['wsHeartbeat'];
+                $hdr = json_decode($ib['wsHeaders'] ?? '', true); if (is_array($hdr) && $hdr) $ws['headers'] = $hdr;
+                $stream['wsSettings'] = $ws;
+            }
             elseif ($net === 'tcp') $stream['tcpSettings'] = ['header' => ['type' => 'none']];
             elseif ($net === 'grpc') $stream['grpcSettings'] = ['serviceName' => ($ib['serviceName'] ?? '') ?: (($ib['host'] ?? '') ?: 'grpc')];
-            elseif ($net === 'httpupgrade') $stream['httpupgradeSettings'] = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/'];
+            elseif ($net === 'httpupgrade') $stream['httpupgradeSettings'] = ['host' => $ib['host'] ?? '', 'path' => $ib['path'] ?? '/', 'acceptProxyProtocol' => !empty($ib['acceptProxy'])];
             elseif ($net === 'mkcp') $stream['kcpSettings'] = ['header' => ['type' => 'none']];
             if ($sec === 'reality') {
                 $dest = $ib['realityDest'] ?? 'www.microsoft.com:443';
                 $stream['realitySettings'] = ['show' => false, 'dest' => $dest, 'xver' => 0,
-                    'serverNames' => [explode(':', $dest)[0]], 'privateKey' => $ib['realityPrivateKey'] ?? '',
+                    'serverNames' => array_values(array_unique(array_filter([explode(':', $dest)[0], $ib['sni'] ?? '']))), 'privateKey' => $ib['realityPrivateKey'] ?? '',
                     'shortIds' => [$ib['realityShortId'] ?? '']];
             } elseif ($sec === 'tls') {
-                $tls = ['certificates' => [[
-                    'certificateFile' => "$certDir/{$ib['tag']}.crt", 'keyFile' => "$certDir/{$ib['tag']}.key"]]];
-                if (!empty($ib['alpn'])) $tls['alpn'] = array_values(array_filter(array_map('trim', explode(',', $ib['alpn']))));
+                $src = $ib['certSource'] ?? 'self';
+                if ($src === 'letsencrypt') {
+                    $dom = ($ib['host'] ?? '') ?: ($ib['sni'] ?? '');
+                    $cf = ($ib['certFile'] ?? '') ?: "/etc/letsencrypt/live/$dom/fullchain.pem";
+                    $kf = ($ib['keyFile'] ?? '') ?: "/etc/letsencrypt/live/$dom/privkey.pem";
+                } elseif ($src === 'file' && !empty($ib['certFile']) && !empty($ib['keyFile'])) {
+                    $cf = $ib['certFile']; $kf = $ib['keyFile'];
+                } else { $cf = "$certDir/{$ib['tag']}.crt"; $kf = "$certDir/{$ib['tag']}.key"; }
+                $cert = ['certificateFile' => $cf, 'keyFile' => $kf];
+                if (!empty($ib['ocspStapling'])) $cert['ocspStapling'] = (int)$ib['ocspStapling'];
+                $tls = ['certificates' => [$cert]];
+                $alpn = array_values(array_filter(array_map('trim', explode(',', $ib['alpn'] ?? ''))));
+                // WebSocket/HTTPUpgrade necesitan http/1.1: con solo h2 el upgrade nunca pasa y no conecta.
+                if (in_array($net, ['ws','httpupgrade'], true) && $alpn && !in_array('http/1.1', $alpn, true)) $alpn[] = 'http/1.1';
+                if ($alpn) $tls['alpn'] = $alpn;
                 if (!empty($ib['sni'])) $tls['serverName'] = $ib['sni'];
                 if (!empty($ib['tlsMin'])) $tls['minVersion'] = $ib['tlsMin'];
                 if (!empty($ib['tlsMax'])) $tls['maxVersion'] = $ib['tlsMax'];
+                if (!empty($ib['cipherSuites'])) $tls['cipherSuites'] = $ib['cipherSuites'];
+                if (!empty($ib['curvePrefs'])) $tls['curvePreferences'] = array_values(array_filter(array_map('trim', explode(',', $ib['curvePrefs']))));
+                if (!empty($ib['rejectUnknownSni'])) $tls['rejectUnknownSni'] = true;
                 $stream['tlsSettings'] = $tls;
             }
             $entry['streamSettings'] = $stream;
